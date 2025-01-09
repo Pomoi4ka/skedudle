@@ -1,25 +1,9 @@
 use teloxide::{prelude::*, types::User, requests::*, payloads::*};
 use std::collections::{BinaryHeap};
-use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, Instant, sleep};
+use tokio::sync::mpsc::{self, Sender};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-
-#[derive(Debug)]
-#[derive(Clone)]
-struct Shared<T>(Arc<Mutex<T>>);
-
-impl<T> Shared<T> {
-    fn new(item: T) -> Self {
-        Self(Arc::new(Mutex::new(item)))
-    }
-
-    fn with_deref<F, R>(&self, f: F) -> R
-        where F: Fn(&mut T) -> R,
-    {
-        f(&mut self.0.lock().unwrap())
-    }
-}
 
 #[derive(Clone)]
 #[derive(Eq)]
@@ -29,6 +13,10 @@ struct Reminder {
     user: UserId,
     message: String,
     firetime: Instant
+}
+
+enum Command {
+    Remind(Reminder),
 }
 
 impl PartialOrd for Reminder {
@@ -43,40 +31,35 @@ impl Ord for Reminder {
     }
 }
 
-#[derive(Clone)]
-#[derive(Default)]
-#[derive(Debug)]
-struct Context {
-    reminder: BinaryHeap<Reminder>
+async fn add_reminder(tx: &Sender<Command>, uid: UserId, time: &str, message: String) {
+    tx.send(Command::Remind(Reminder {
+        user: uid,
+        firetime: Instant::now(),
+        message
+    })).await.unwrap();
 }
 
-impl Context {
-    fn add_reminder(&mut self, uid: UserId, time: &str, message: String) {
-        println!("trying to add reminder with time {time} and message '{message}'");
+async fn schedule(bot: &Bot, user: &User, tx: &Sender<Command>, args: &Vec<&str>) -> Vec<JsonRequest<SendMessage>> {
+    let mut reqs = vec![];
+    match args[..] {
+        ["after", time, ..] => {
+            add_reminder(tx, user.id, time, args[2..].join(" ")).await;
+            reqs.push(bot.send_message(user.id, "Reminder is set"))
+        },
+        ["test"] => reqs.push(bot.send_message(user.id, "Test")),
+        _ => {}
     }
-
-    fn schedule(&mut self, bot: &Bot, user: &User, args: &Vec<&str>) -> Vec<JsonRequest<SendMessage>> {
-        let mut reqs = vec![];
-        match args[..] {
-            ["after", time, ..] => {
-                self.add_reminder(user.id, time, args[2..].join(" "));
-                reqs.push(bot.send_message(user.id, "Reminder is set"))
-            },
-                ["test"] => reqs.push(bot.send_message(user.id, "Test")),
-            _ => {}
-        }
-        reqs.push(bot.send_message(user.id, "Scheduling is not implemented"));
-        reqs
-    }
+    reqs.push(bot.send_message(user.id, "Scheduling is not implemented"));
+    reqs
 }
 
-async fn text_message(bot: Bot, user: User, ctx: Shared<Context>, message_text: String) -> Result<(), Error> {
+async fn text_message(bot: Bot, user: User, tx: Sender<Command>, message_text: String) -> Result<(), Error> {
     let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
     let command = iter.next().ok_or("Empty command")?;
     let args: Vec<_> = iter.collect();
 
     for msg in match command {
-        "schedule" => ctx.with_deref(|x| x.schedule(&bot, &user, &args)),
+        "schedule" => schedule(&bot, &user, &tx, &args).await,
         _ => vec![bot.send_message(user.id, format!("Unknown command: {command}"))]
     } { msg.await?; }
 
@@ -94,10 +77,22 @@ async fn main() {
             Message::filter_text().endpoint(text_message),
         );
 
-    let ctx = Shared::new(Context::default());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(100);
+
+    tokio::spawn(async move {
+        while let Some(resp) = cmd_rx.recv().await {
+            match resp {
+                Command::Remind(Reminder {
+                    user,
+                    firetime,
+                    message
+                }) => println!("tried to add reminder for user {user} with message {message}"),
+            }
+        }
+    });
 
     Dispatcher::builder(bot, schema)
-        .dependencies(dptree::deps![ctx])
+        .dependencies(dptree::deps![cmd_tx.clone()])
         .enable_ctrlc_handler()
         .build()
         .dispatch()
