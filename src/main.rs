@@ -2,8 +2,59 @@ use teloxide::{prelude::*, types::User, requests::*, payloads::*};
 use std::collections::{BinaryHeap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
+use regex::Regex;
+use std::str::FromStr;
+use chrono::prelude::*;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug)]
+struct Time {
+    day: Option<u32>,
+    month: Option<u32>,
+    hour: u32,
+    minute: u32,
+    second: Option<u32>,
+}
+
+impl Time {
+    fn to_duration_from_now(&self) -> Result<Duration, &'static str> {
+        let now = Local::now();
+        let year = now.year();
+        let day = self.day.unwrap_or(now.day());
+        let month = self.month.unwrap_or(now.month());
+        let second = self.second.unwrap_or(0); // Default to 0 if not provided
+
+        let dt = Local.with_ymd_and_hms(year, month, day, self.hour, self.minute, second).unwrap();
+        let dt = (dt - Local::now()).num_seconds();
+        Ok(if dt < 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(dt.try_into().unwrap())
+        })
+    }
+}
+
+impl FromStr for Time {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Define the regex pattern
+        let re = Regex::new(r"^(?:(\d{1,2})\.(\d{1,2})_)?(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$").unwrap();
+        // Match the input string against the regex
+        if let Some(caps) = re.captures(s) {
+            let day = caps.get(1).map(|m| m.as_str().parse::<u32>().unwrap());
+            let month = caps.get(2).map(|m| m.as_str().parse::<u32>().unwrap());
+            let hour = caps[3].parse::<u32>().map_err(|_| "Invalid hour")?;
+            let minute = caps[4].parse::<u32>().map_err(|_| "Invalid minute")?;
+            let second = caps.get(5).map(|m| m.as_str().parse::<u32>().unwrap());
+
+            Ok(Time { day, month, hour, minute, second })
+        } else {
+            Err("Invalid time format")
+        }
+    }
+}
 
 #[derive(Clone)]
 #[derive(Eq)]
@@ -61,25 +112,35 @@ fn parse_duration(duration: &str) -> Option<Duration> {
     if d == Duration::ZERO { None } else { Some(d) }
 }
 
-async fn add_reminder(tx: &Sender<Command>, uid: UserId, duration: &str, message: String) {
-    if let Some(dur) = parse_duration(duration) {
-        tx.send(Command::Remind(Reminder {
-            user: uid,
-            firetime: Instant::now() + dur,
-            message
-        })).await.unwrap();
-    } else {
-        tx.send(Command::Error(uid, format!("Invalid duration format: {duration}"))).await.unwrap();
-    }
+async fn add_reminder(tx: &Sender<Command>, uid: UserId, duration: Instant, message: String) {
+    tx.send(Command::Remind(Reminder {
+        user: uid,
+        firetime: duration,
+        message
+    })).await.unwrap();
 }
 
 async fn remind(bot: &Bot, user: &User, tx: &Sender<Command>, args: &Vec<&str>) -> Vec<JsonRequest<SendMessage>> {
     let mut reqs = vec![];
     match args[..] {
         ["after", duration, ..] => {
-            add_reminder(tx, user.id, duration, args[2..].join(" ")).await;
+            if let Some(dur) = parse_duration(duration) {
+                add_reminder(tx, user.id, Instant::now() + dur, args[2..].join(" ")).await;
+            } else {
+                tx.send(Command::Error(user.id, format!("Invalid duration format: {duration}"))).await.unwrap();
+            }
         },
-        ["test"] => reqs.push(bot.send_message(user.id, "Test")),
+        ["at", time, ..] => {
+            match Time::from_str(time) {
+                Ok(time) => {
+                    match time.to_duration_from_now() {
+                        Ok(dur) => add_reminder(tx, user.id, Instant::now() + dur, args[2..].join(" ")).await,
+                        Err(err) => tx.send(Command::Error(user.id, format!("Failed to get duration: {err}"))).await.unwrap(),
+                    }
+                },
+                Err(e) => tx.send(Command::Error(user.id, format!("Invalid time format: {time}: {e}"))).await.unwrap(),
+            }
+        },
         _ => {}
     }
     reqs.push(bot.send_message(user.id, "Scheduling is not implemented"));
