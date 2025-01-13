@@ -217,9 +217,8 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
 
 struct ReminderCtx<'a> {
     bot: Bot,
-    // TODO: move reminders and counters to a User structure (and remove userid from Reminder and Counter)
     reminders: BinaryHeap<Reminder>,
-    counters: HashMap<String, Counter>,
+    counters: HashMap<(UserId, String), Counter>,
     rx: &'a mut Receiver<Event>
 }
 
@@ -237,16 +236,16 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
         Some(resp) = ctx.rx.recv() => {
             match resp {
                 Event::Inc(user, name) => {
-                    if let Some(counter) = ctx.counters.get(&name) {
+                    if let Some(counter) = ctx.counters.get(&(user, name.clone())) {
                         ctx.send_message(user, &format!("{name}: {}", counter.count + 1).to_string()).await;
-                        ctx.counters.get_mut(&name).unwrap().count += 1;
+                        ctx.counters.get_mut(&(user, name)).unwrap().count += 1;
                     } else {
                         ctx.send_message(user, &format!("No such counter {name}").to_string()).await;
                     }
                 },
                 Event::CreateCounter(counter) => {
                     ctx.send_message(counter.user, "Counter added.").await;
-                    ctx.counters.insert(counter.name.clone(), counter);
+                    ctx.counters.insert((counter.user, counter.name.clone()), counter);
                 },
                 Event::Remind(reminder) => {
                     ctx.send_message(reminder.user, "Reminder added.").await;
