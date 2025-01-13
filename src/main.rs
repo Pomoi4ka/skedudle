@@ -1,5 +1,5 @@
 use teloxide::{prelude::*, types::User, requests::*, payloads::*};
-use std::collections::{BinaryHeap};
+use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use regex::Regex;
@@ -73,9 +73,18 @@ impl Reminder {
     }
 }
 
-enum Command {
-    Error(UserId, String),
+#[derive(Clone)]
+struct Counter {
+    user: UserId,
+    name: String,
+    description: String,
+    count: i64,
+}
+
+enum Event {
+    CreateCounter(Counter),
     Remind(Reminder),
+    Inc(UserId, String),
 }
 
 impl PartialOrd for Reminder {
@@ -87,6 +96,19 @@ impl PartialOrd for Reminder {
 impl Ord for Reminder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.firetime.cmp(&other.firetime).reverse()
+    }
+}
+
+struct EventCtx<'a> {
+    bot: &'a Bot,
+    user: &'a User,
+    tx: &'a Sender<Event>,
+    args: &'a Vec<&'a str>
+}
+
+impl<'a> EventCtx<'a> {
+    async fn send_message(&self, message: String) {
+        let _ = self.bot.send_message(self.user.id, message).await;
     }
 }
 
@@ -112,50 +134,75 @@ fn parse_duration(duration: &str) -> Option<Duration> {
     if d == Duration::ZERO { None } else { Some(d) }
 }
 
-async fn add_reminder(tx: &Sender<Command>, uid: UserId, duration: Instant, message: String) {
-    tx.send(Command::Remind(Reminder {
+async fn add_reminder(tx: &Sender<Event>, uid: UserId, duration: Instant, message: String) {
+    tx.send(Event::Remind(Reminder {
         user: uid,
         firetime: duration,
         message
     })).await.unwrap();
 }
 
-async fn remind(bot: &Bot, user: &User, tx: &Sender<Command>, args: &Vec<&str>) -> Vec<JsonRequest<SendMessage>> {
-    let mut reqs = vec![];
-    match args[..] {
+async fn remind(ctx: EventCtx<'_>) {
+    match ctx.args[..] {
         ["after", duration, ..] => {
             if let Some(dur) = parse_duration(duration) {
-                add_reminder(tx, user.id, Instant::now() + dur, args[2..].join(" ")).await;
+                add_reminder(ctx.tx, ctx.user.id, Instant::now() + dur, ctx.args[2..].join(" ")).await;
             } else {
-                tx.send(Command::Error(user.id, format!("Invalid duration format: {duration}"))).await.unwrap();
+                ctx.send_message(format!("Invalid duration format: {duration}")).await;
             }
         },
         ["at", time, ..] => {
             match Time::from_str(time) {
                 Ok(time) => {
                     match time.to_duration_from_now() {
-                        Ok(dur) => add_reminder(tx, user.id, Instant::now() + dur, args[2..].join(" ")).await,
-                        Err(err) => tx.send(Command::Error(user.id, format!("Failed to get duration: {err}"))).await.unwrap(),
+                        Ok(dur) => add_reminder(ctx.tx, ctx.user.id, Instant::now() + dur, ctx.args[2..].join(" ")).await,
+                        Err(err) => ctx.send_message(format!("Failed to get duration: {err}")).await,
                     }
                 },
-                Err(e) => tx.send(Command::Error(user.id, format!("Invalid time format: {time}: {e}"))).await.unwrap(),
+                Err(e) => ctx.send_message(format!("Invalid time format: {time}: {e}")).await,
             }
         },
-        _ => {}
+        [inv, ..] => ctx.send_message(format!("Invalid syntax: {inv}")).await,
+        [] => ctx.send_message("Event syntax: at <time> <message> | after <duration> <message>".to_string()).await,
     }
-    reqs.push(bot.send_message(user.id, "Scheduling is not implemented"));
-    reqs
 }
 
-async fn text_message(bot: Bot, user: User, tx: Sender<Command>, message_text: String) -> Result<(), Error> {
+async fn new_counter(ctx: EventCtx<'_>) {
+    match ctx.args[..] {
+        [name] |
+        [name, ..] =>
+            ctx.tx.send(Event::CreateCounter(Counter {
+                user: ctx.user.id,
+                name: name.to_string(),
+                description: ctx.args[1..].join(" "),
+                count: 0
+            })).await.unwrap(),
+        [] => {
+            let _ = ctx.send_message("Counter should have at least name".to_string()).await;
+        },
+    };
+}
+
+async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
     let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
     let command = iter.next().ok_or("Empty command")?;
     let args: Vec<_> = iter.collect();
 
-    for msg in match command {
-        "/remind" => remind(&bot, &user, &tx, &args).await,
-        _ => vec![bot.send_message(user.id, format!("Unknown command: {command}"))]
-    } { msg.await?; }
+    let command_ctx = EventCtx {
+        bot: &bot,
+        user: &user,
+        tx: &tx,
+        args: &args
+    };
+    match &command[0..1] {
+        "/" => match command {
+            "/remind" => remind(command_ctx).await,
+            "/createcounter" => new_counter(command_ctx).await,
+            _ => command_ctx.send_message(format!("Unknown command: {command}")).await
+        },
+        "!" => tx.send(Event::Inc(user.id, command[1..].to_string())).await.unwrap(),
+        &_ => command_ctx.send_message(format!("Unknown prefix: {}", &command[0..1])).await
+    }
 
     Ok(())
 }
@@ -168,16 +215,42 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
     }
 }
 
-async fn reminder_loop(bot: &Bot, reminders: &mut BinaryHeap<Reminder>, cmd_rx: &mut Receiver<Command>) {
+struct ReminderCtx<'a> {
+    bot: Bot,
+    // TODO: move reminders and counters to a User structure (and remove userid from Reminder and Counter)
+    reminders: BinaryHeap<Reminder>,
+    counters: HashMap<String, Counter>,
+    rx: &'a mut Receiver<Event>
+}
+
+impl<'a> ReminderCtx<'a> {
+    async fn send_message(&self, id: UserId, message: &str) {
+        let _ = self.bot.send_message(id, message).await;
+    }
+}
+
+async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
     tokio::select! {
-        _ = sleep_for_reminder(&reminders) => {
-            let _ = reminders.pop().unwrap().remind(&bot).await;
+        _ = sleep_for_reminder(&ctx.reminders) => {
+            let _ = ctx.reminders.pop().unwrap().remind(&ctx.bot).await;
         },
-        Some(resp) = cmd_rx.recv() => {
+        Some(resp) = ctx.rx.recv() => {
             match resp {
-                Command::Remind(reminder) => reminders.push(reminder),
-                Command::Error(user, err) => {
-                    let _ = bot.send_message(user, format!("Error occured: {}", err)).await;
+                Event::Inc(user, name) => {
+                    if let Some(counter) = ctx.counters.get(&name) {
+                        ctx.send_message(user, &format!("{name}: {}", counter.count + 1).to_string()).await;
+                        ctx.counters.get_mut(&name).unwrap().count += 1;
+                    } else {
+                        ctx.send_message(user, &format!("No such counter {name}").to_string()).await;
+                    }
+                },
+                Event::CreateCounter(counter) => {
+                    ctx.send_message(counter.user, "Counter added.").await;
+                    ctx.counters.insert(counter.name.clone(), counter);
+                },
+                Event::Remind(reminder) => {
+                    ctx.send_message(reminder.user, "Reminder added.").await;
+                    ctx.reminders.push(reminder)
                 },
             }
         }
@@ -193,14 +266,19 @@ async fn main() {
         .filter_map(|update: Update| update.from().cloned())
         .branch(Message::filter_text().endpoint(text_message));
 
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(100);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Event>(100);
 
     {
         let bot = bot.clone();
         tokio::spawn(async move {
-            let mut reminders = BinaryHeap::new();
+            let mut ctx = ReminderCtx {
+                bot,
+                reminders: BinaryHeap::new(),
+                counters: HashMap::new(),
+                rx: &mut cmd_rx,
+            };
             loop {
-                reminder_loop(&bot, &mut reminders, &mut cmd_rx).await;
+                reminder_loop(&mut ctx).await;
             }
         });
     }
