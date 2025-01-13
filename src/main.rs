@@ -26,7 +26,15 @@ impl Time {
         let second = self.second.unwrap_or(0); // Default to 0 if not provided
 
         let dt = Local.with_ymd_and_hms(year, month, day, self.hour, self.minute, second).unwrap();
-        let dt = (dt - Local::now()).num_seconds();
+        let mut dt = (dt - Local::now()).num_seconds();
+        if dt < 0 {
+            if self.day.is_none() {
+                dt += 3600*24;
+            } else {
+                dt = (Local.with_ymd_and_hms(year + 1, month, day, self.hour, self.minute, second).unwrap()
+                    - Local::now()).num_seconds();
+            }
+        }
         Ok(if dt < 0 {
             Duration::ZERO
         } else {
@@ -56,6 +64,39 @@ impl FromStr for Time {
     }
 }
 
+fn duration_to_string(dur: Duration) -> String {
+    let mut s = dur.as_secs();
+    let (mut w, mut d, mut h, mut m) = (0, 0, 0, 0);
+    while s >= 7*24*3600 {
+        w += 1;
+        s -= 7*24*3600;
+    }
+    while s >= 24*3600 {
+        d += 1;
+        s -= 24*3600
+    }
+    while s >= 3600 {
+        h += 1;
+        s -= 3600
+    }
+    while s >= 60 {
+        m += 1;
+        s -= 60
+    }
+    let mut result = vec![];
+    if w > 0 { result.push(format!("{w} wks")); }
+    if d > 0 { result.push(format!("{d} dys")); }
+    if h > 0 { result.push(format!("{h} hrs")); }
+    if m > 0 { result.push(format!("{m} min")); }
+    if s > 0 { result.push(format!("{s} secs")); }
+    result.join(" ")
+}
+
+fn instant_to_string(ts: Instant) -> String {
+    let dur = ts - Instant::now();
+    format!("{}", (Local::now() + dur).format("%Y-%m-%d %H:%M:%S"))
+}
+
 #[derive(Clone)]
 #[derive(Eq)]
 #[derive(PartialEq)]
@@ -63,13 +104,17 @@ impl FromStr for Time {
 struct Reminder {
     user: UserId,
     message: String,
-    firetime: Instant
+    firetime: Instant,
+    period: Option<Duration>
 }
 
 impl Reminder {
-    async fn remind(&self, bot: &Bot) -> Result<(), Error> {
-        bot.send_message(self.user, format!("Reminder fired: {}", self.message)).await?;
-        Ok(())
+    async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) {
+        let _ = ctx.bot.send_message(self.user, format!("Reminder fired: {}", self.message)).await;
+        if let Some(period) = self.period {
+            self.firetime += period;
+            ctx.reminders.push(self.clone());
+        }
     }
 }
 
@@ -84,6 +129,7 @@ struct Counter {
 enum Event {
     CreateCounter(Counter),
     Remind(Reminder),
+    Reminders(UserId),
     Inc(UserId, String),
 }
 
@@ -134,34 +180,49 @@ fn parse_duration(duration: &str) -> Option<Duration> {
     if d == Duration::ZERO { None } else { Some(d) }
 }
 
-async fn add_reminder(tx: &Sender<Event>, uid: UserId, duration: Instant, message: String) {
-    tx.send(Event::Remind(Reminder {
-        user: uid,
-        firetime: duration,
-        message
+async fn add_reminder_dur(ctx: EventCtx<'_>, dur: Duration, period: Option<&str>) {
+    let period_dur = if let Some(period) = period {
+        if let Some(period) = parse_duration(&period) {
+            Some(period)
+        } else {
+            ctx.send_message(format!("Invalid duration format: {period}")).await;
+            return;
+        }
+    } else {
+        None
+    };
+    ctx.tx.send(Event::Remind(Reminder {
+        user: ctx.user.id,
+        firetime: Instant::now() + dur,
+        message: ctx.args[2 + 2*(period_dur.is_some() as usize)..].join(" "),
+        period: period_dur
     })).await.unwrap();
+}
+
+async fn add_reminder_at(ctx: EventCtx<'_>, time: &str, period: Option<&str>) {
+    match Time::from_str(time) {
+        Ok(time) => match time.to_duration_from_now() {
+            Ok(dur) => add_reminder_dur(ctx, dur, period).await,
+            Err(err) => ctx.send_message(format!("Failed to get duration: {err}")).await,
+        },
+        Err(e) => ctx.send_message(format!("Invalid time format: {time}: {e}")).await,
+    };
+}
+
+async fn add_reminder_after(ctx: EventCtx<'_>, duration: &str, period: Option<&str>) {
+    if let Some(dur) = parse_duration(duration) {
+        add_reminder_dur(ctx, dur, period).await;
+    } else {
+        ctx.send_message(format!("Invalid duration format: {duration}")).await;
+    }
 }
 
 async fn remind(ctx: EventCtx<'_>) {
     match ctx.args[..] {
-        ["after", duration, ..] => {
-            if let Some(dur) = parse_duration(duration) {
-                add_reminder(ctx.tx, ctx.user.id, Instant::now() + dur, ctx.args[2..].join(" ")).await;
-            } else {
-                ctx.send_message(format!("Invalid duration format: {duration}")).await;
-            }
-        },
-        ["at", time, ..] => {
-            match Time::from_str(time) {
-                Ok(time) => {
-                    match time.to_duration_from_now() {
-                        Ok(dur) => add_reminder(ctx.tx, ctx.user.id, Instant::now() + dur, ctx.args[2..].join(" ")).await,
-                        Err(err) => ctx.send_message(format!("Failed to get duration: {err}")).await,
-                    }
-                },
-                Err(e) => ctx.send_message(format!("Invalid time format: {time}: {e}")).await,
-            }
-        },
+        ["after", duration, "every", period, ..] => add_reminder_after(ctx, duration, Some(period)).await,
+        ["after", duration, ..]                  => add_reminder_after(ctx, duration, None).await,
+        ["at", time, "every", period, ..]        => add_reminder_at(ctx, time, Some(period)).await,
+        ["at", time, ..]                         => add_reminder_at(ctx, time, None).await,
         [inv, ..] => ctx.send_message(format!("Invalid syntax: {inv}")).await,
         [] => ctx.send_message("Event syntax: at <time> <message> | after <duration> <message>".to_string()).await,
     }
@@ -196,6 +257,7 @@ async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: Str
     };
     match &command[0..1] {
         "/" => match command {
+            "/reminders" => tx.send(Event::Reminders(user.id)).await.unwrap(),
             "/remind" => remind(command_ctx).await,
             "/createcounter" => new_counter(command_ctx).await,
             _ => command_ctx.send_message(format!("Unknown command: {command}")).await
@@ -223,7 +285,7 @@ struct ReminderCtx<'a> {
 }
 
 impl<'a> ReminderCtx<'a> {
-    async fn send_message(&self, id: UserId, message: &str) {
+    async fn send_message(&self, id: UserId, message: String) {
         let _ = self.bot.send_message(id, message).await;
     }
 }
@@ -231,24 +293,41 @@ impl<'a> ReminderCtx<'a> {
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
     tokio::select! {
         _ = sleep_for_reminder(&ctx.reminders) => {
-            let _ = ctx.reminders.pop().unwrap().remind(&ctx.bot).await;
+            ctx.reminders.pop().unwrap().remind(ctx).await;
         },
         Some(resp) = ctx.rx.recv() => {
             match resp {
+                Event::Reminders(user) => {
+                    let mut answer = String::new();
+                    answer.push_str("Reminders:\n");
+                    for (i, Reminder {message, period, firetime, ..})
+                    in ctx.reminders
+                        .iter()
+                        .filter(|x| x.user == user)
+                        .enumerate()
+                    {
+                        answer.push_str(&format!("  {i}: {message} will fire off at {}", instant_to_string(*firetime)).to_string());
+                        if let Some(period) = period {
+                            answer.push_str(&format!(" every {}", duration_to_string(*period)).to_string());
+                        }
+                        answer.push_str("\n");
+                    }
+                    ctx.send_message(user, answer).await;
+                },
                 Event::Inc(user, name) => {
                     if let Some(counter) = ctx.counters.get(&(user, name.clone())) {
-                        ctx.send_message(user, &format!("{name}: {}", counter.count + 1).to_string()).await;
+                        ctx.send_message(user, format!("{name}: {}", counter.count + 1)).await;
                         ctx.counters.get_mut(&(user, name)).unwrap().count += 1;
                     } else {
-                        ctx.send_message(user, &format!("No such counter {name}").to_string()).await;
+                        ctx.send_message(user, format!("No such counter {name}")).await;
                     }
                 },
                 Event::CreateCounter(counter) => {
-                    ctx.send_message(counter.user, "Counter added.").await;
+                    ctx.send_message(counter.user, "Counter added.".to_string()).await;
                     ctx.counters.insert((counter.user, counter.name.clone()), counter);
                 },
                 Event::Remind(reminder) => {
-                    ctx.send_message(reminder.user, "Reminder added.").await;
+                    ctx.send_message(reminder.user, "Reminder added.".to_string()).await;
                     ctx.reminders.push(reminder)
                 },
             }
