@@ -93,8 +93,7 @@ fn duration_to_string(dur: Duration) -> String {
 }
 
 fn instant_to_string(ts: Instant) -> String {
-    let dur = ts - Instant::now();
-    format!("{}", (Local::now() + dur).format("%Y-%m-%d %H:%M:%S"))
+    format!("{}", (Local::now() + (ts - Instant::now())).format("%Y-%m-%d %H:%M:%S"))
 }
 
 #[derive(Clone)]
@@ -128,6 +127,7 @@ struct Counter {
 
 enum Event {
     CreateCounter(Counter),
+    RemoveReminder(UserId, Vec<u32>),
     Remind(Reminder),
     Reminders(UserId),
     Inc(UserId, String),
@@ -244,6 +244,25 @@ async fn new_counter(ctx: EventCtx<'_>) {
     };
 }
 
+async fn remove_reminder(ctx: EventCtx<'_>) {
+    match ctx.args[..] {
+        [_, ..] => {
+            let ids = ctx.args
+                .iter()
+                .map(|x| x.parse::<u32>()).
+                filter(|x| x.is_ok())
+                .map(|x| x.unwrap())
+                .collect::<Vec<u32>>();
+            if ids.len() != ctx.args.len() {
+                ctx.send_message("Some id is in incorrect form".to_string()).await;
+            } else {
+                ctx.tx.send(Event::RemoveReminder(ctx.user.id, ids)).await.unwrap();
+            }
+        },
+        [] => ctx.send_message("Expected ids of the reminders".to_string()).await,
+    }
+}
+
 async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
     let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
     let command = iter.next().ok_or("Empty command")?;
@@ -257,6 +276,7 @@ async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: Str
     };
     match &command[0..1] {
         "/" => match command {
+            "/removereminder" => remove_reminder(command_ctx).await,
             "/reminders" => tx.send(Event::Reminders(user.id)).await.unwrap(),
             "/remind" => remind(command_ctx).await,
             "/createcounter" => new_counter(command_ctx).await,
@@ -293,10 +313,27 @@ impl<'a> ReminderCtx<'a> {
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
     tokio::select! {
         _ = sleep_for_reminder(&ctx.reminders) => {
-            ctx.reminders.pop().unwrap().remind(ctx).await;
+            if !ctx.reminders.is_empty() {
+                ctx.reminders.pop().unwrap().remind(ctx).await;
+            }
         },
         Some(resp) = ctx.rx.recv() => {
             match resp {
+                Event::RemoveReminder(user, mut rems) => {
+                    rems.sort();
+                    rems.reverse();
+                    let mut orems = ctx.reminders
+                        .iter()
+                        .filter(|x| x.user == user)
+                        .map(|x| x.clone())
+                        .collect::<Vec<_>>();
+                    ctx.reminders.retain(|x| x.user != user);
+                    rems.iter().for_each(|x| if (*x as usize) < orems.len() {
+                        orems.remove(*x as usize);
+                    });
+                    ctx.reminders.append(&mut BinaryHeap::from(orems));
+                    ctx.send_message(user, "Removed reminders".to_string()).await;
+                },
                 Event::Reminders(user) => {
                     let mut answer = String::new();
                     answer.push_str("Reminders:\n");
