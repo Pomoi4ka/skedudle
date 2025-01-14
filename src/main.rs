@@ -1,10 +1,11 @@
-use teloxide::{prelude::*, types::User, requests::*, payloads::*};
+use teloxide::{prelude::*, types::{User, BotCommand}, requests::*, payloads::*};
 use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use regex::Regex;
 use std::str::FromStr;
 use chrono::prelude::*;
+use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -25,14 +26,23 @@ impl Time {
         let month = self.month.unwrap_or(now.month());
         let second = self.second.unwrap_or(0); // Default to 0 if not provided
 
-        let dt = Local.with_ymd_and_hms(year, month, day, self.hour, self.minute, second).unwrap();
+        let local_time_constr = |y, m, d, h, min, sec| {
+            let tm = Local.with_ymd_and_hms(y, m, d, h, min, sec);
+            if chrono::LocalResult::<DateTime<chrono::Local>>::None == tm {
+                Err("Could not construct time")
+            } else {
+                Ok(tm.unwrap())
+            }
+        };
+
+        let dt = local_time_constr(year, month, day, self.hour, self.minute, second)?;
         let mut dt = (dt - Local::now()).num_seconds();
         if dt < 0 {
             if self.day.is_none() {
                 dt += 3600*24;
             } else {
-                dt = (Local.with_ymd_and_hms(year + 1, month, day, self.hour, self.minute, second).unwrap()
-                    - Local::now()).num_seconds();
+                dt = (local_time_constr(year + 1, month, day, self.hour, self.minute, second)?
+                       - Local::now()).num_seconds();
             }
         }
         Ok(if dt < 0 {
@@ -263,7 +273,46 @@ async fn remove_reminder(ctx: EventCtx<'_>) {
     }
 }
 
-async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
+enum CommandEnums {
+    RemoveReminder,
+    Reminders,
+    Remind,
+    NewCounter,
+}
+
+impl Commands<'_> {
+    fn init() -> Arc<Self> {
+        Arc::new(Self{
+            commands: HashMap::from([
+                ("/removereminder", (CommandEnums::RemoveReminder, "Remove reminder by specified id")),
+                ("/reminders", (CommandEnums::Reminders, "List active reminders")),
+                ("/remind", (CommandEnums::Remind, "Create reminder")),
+                ("/createcounter", (CommandEnums::NewCounter, "Create a new counter")),
+            ])
+        })
+    }
+
+    async fn set_commands(&self, bot: &Bot) {
+        let _ = bot.set_my_commands(self.commands.iter().map(|(k, v)| BotCommand::new(*k, v.1))).await;
+    }
+}
+
+impl CommandEnums {
+    async fn run(&self, ctx: EventCtx<'_>) {
+        match self {
+            Self::RemoveReminder => remove_reminder(ctx).await,
+            Self::Reminders      => ctx.tx.send(Event::Reminders(ctx.user.id)).await.unwrap(),
+            Self::Remind         => remind(ctx).await,
+            Self::NewCounter     => new_counter(ctx).await,
+        }
+    }
+}
+
+struct Commands<'a> {
+    commands: HashMap<&'a str, (CommandEnums, &'a str)>,
+}
+
+async fn text_message(bot: Bot, user: User, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
     let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
     let command = iter.next().ok_or("Empty command")?;
     let args: Vec<_> = iter.collect();
@@ -275,12 +324,12 @@ async fn text_message(bot: Bot, user: User, tx: Sender<Event>, message_text: Str
         args: &args
     };
     match &command[0..1] {
-        "/" => match command {
-            "/removereminder" => remove_reminder(command_ctx).await,
-            "/reminders" => tx.send(Event::Reminders(user.id)).await.unwrap(),
-            "/remind" => remind(command_ctx).await,
-            "/createcounter" => new_counter(command_ctx).await,
-            _ => command_ctx.send_message(format!("Unknown command: {command}")).await
+        "/" => {
+            if let Some(command) = commands.commands.get(command) {
+                command.0.run(command_ctx).await;
+            } else {
+                command_ctx.send_message(format!("Unknown command: {command}")).await;
+            }
         },
         "!" => tx.send(Event::Inc(user.id, command[1..].to_string())).await.unwrap(),
         &_ => command_ctx.send_message(format!("Unknown prefix: {}", &command[0..1])).await
@@ -353,7 +402,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                 },
                 Event::Inc(user, name) => {
                     if let Some(counter) = ctx.counters.get(&(user, name.clone())) {
-                        ctx.send_message(user, format!("{name}: {}", counter.count + 1)).await;
+                        ctx.send_message(user, format!("{}", counter.count + 1)).await;
                         ctx.counters.get_mut(&(user, name)).unwrap().count += 1;
                     } else {
                         ctx.send_message(user, format!("No such counter {name}")).await;
@@ -381,6 +430,8 @@ async fn main() {
         .filter_map(|update: Update| update.from().cloned())
         .branch(Message::filter_text().endpoint(text_message));
 
+    let commands = Commands::init();
+    commands.set_commands(&bot).await;
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Event>(100);
 
     {
@@ -399,7 +450,7 @@ async fn main() {
     }
 
     Dispatcher::builder(bot, schema)
-        .dependencies(dptree::deps![cmd_tx.clone()])
+        .dependencies(dptree::deps![cmd_tx.clone(), commands])
         .enable_ctrlc_handler()
         .build()
         .dispatch()
