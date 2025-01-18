@@ -10,6 +10,8 @@ use std::str::FromStr;
 use chrono::prelude::*;
 use std::sync::Arc;
 use std::fmt::Display;
+use rusqlite::{Connection, params};
+use tokio::sync::Mutex;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -118,6 +120,7 @@ impl Display for Fmt<Duration> {
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Reminder {
+    id: Option<u64>,
     user: UserId,
     message: String,
     firetime: Instant,
@@ -133,6 +136,7 @@ impl Reminder {
     ) -> Self
     {
         Self {
+            id: None,
             user,
             message,
             firetime,
@@ -170,6 +174,7 @@ impl Reminder {
 
 #[derive(Clone, Eq, PartialEq)]
 struct Counter {
+    name: String,
     description: String,
     count: i64,
 }
@@ -177,7 +182,7 @@ struct Counter {
 #[deny(dead_code)]
 enum Event {
     Counters(UserId),
-    CreateCounter(UserId, String, Counter),
+    CreateCounter(UserId, Counter),
     RemoveReminder(UserId, Vec<u32>),
     Remind(Reminder),
     Reminders(UserId),
@@ -288,8 +293,8 @@ async fn new_counter(ctx: EventCtx<'_>) {
             ctx.tx.send(
                 Event::CreateCounter(
                     ctx.user.id,
-                    name.to_string(),
                     Counter {
+                        name: name.to_string(),
                         description: ctx.args[1..].join(" "),
                         count: 0
                     })
@@ -334,7 +339,7 @@ impl Commands<'_> {
     fn init() -> Arc<Self> {
         Arc::new(Self{
             commands: HashMap::from([
-                ("/activereminders", (CommandEnums::ActiveReminders, "Lists active reminders")),
+                ("/activereminders", (CommandEnums::ActiveReminders, "List reminders that wasn't dismissed")),
                 ("/removereminder", (CommandEnums::RemoveReminder, "Remove reminder by specified id")),
                 ("/reminders", (CommandEnums::Reminders, "List active reminders")),
                 ("/remind", (CommandEnums::Remind, "Create reminder")),
@@ -404,13 +409,46 @@ struct ReminderCtx<'a> {
     bot: Bot,
     active_reminders: HashMap<MessageId, Reminder>,
     reminders: BinaryHeap<Reminder>,
-    counters: HashMap<UserId, HashMap<String, Counter>>,
-    rx: &'a mut Receiver<Event>
+    rx: &'a mut Receiver<Event>,
+    db: Mutex<Connection>
 }
 
 impl<'a> ReminderCtx<'a> {
+    fn new(bot: Bot, rx: &'a mut Receiver<Event>, db: Connection) -> Result<Self, Box<dyn std::error::Error>> {
+        let active_reminders = HashMap::new();
+        let reminders = BinaryHeap::new();
+
+        Ok(Self {
+            bot,
+            rx,
+            db: db.into(),
+            active_reminders,
+            reminders,
+        })
+    }
+
+    async fn register_new_counter(&mut self, user: UserId, counter: Counter) -> Result<(), Error> {
+        self.db.lock().await
+            .execute("INSERT INTO Counters (user, name, description) VALUES (?1, ?2, ?3)",
+                     params![
+                         user.0,
+                         counter.name.clone(),
+                         match counter.description.as_str() {
+                             "" => None,
+                             desc => Some(desc),
+                         }
+                     ])?;
+        Ok(())
+    }
+
     async fn send_message(&self, id: UserId, message: &str) -> Result<Message, Error> {
         Ok(self.bot.send_message(id, message).await?)
+    }
+
+    async fn increment_counter(&self, user: UserId, name: &str) -> Result<u64, Error> {
+        Ok(self.db.lock().await
+            .query_row("UPDATE Counters SET count = count + 1 WHERE user = ?1 AND name = ?2 RETURNING count",
+                       params![user.0, name], |row| row.get(0))?)
     }
 
     async fn send_message_markdown(&self, id: UserId, message: &str) -> Result<Message, Error>
@@ -461,28 +499,25 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     }
                     ctx.send_message(user, &answer).await?;
                 },
-                Event::Inc(userid, name) => {
-                    let mut message = format!("❌ No such counter {name}");
-                    if let Some(user) = ctx.counters.get_mut(&userid) {
-                        if let Some(counter) = user.get_mut(&name) {
-                            message = format!("{}", counter.count + 1);
-                            counter.count += 1;
-                        }
-                    }
-                    ctx.send_message(userid, &message).await?;
+                Event::Inc(user, name) => {
+                    ctx.send_message(user, &match ctx.increment_counter(user, &name).await {
+                        Ok(count) => format!("{}", count),
+                        Err(err) => {
+                            println!("{}", err);
+                            format!("❌ No such counter {name}")
+                        },
+                    }).await?;
                 },
-                Event::CreateCounter(userid, name, counter) => {
-                    let mut answer = "✅ Counter added.";
-                    if let Some(user) = ctx.counters.get_mut(&userid) {
-                        if !user.contains_key(&name) {
-                            user.insert(name, counter);
-                        } else {
-                            answer = "❌ Such counter already exists.";
+                Event::CreateCounter(userid, counter) => {
+                    match ctx.register_new_counter(userid, counter).await {
+                        Ok(_) => {
+                            ctx.send_message(userid, "✅ Counter added.").await?;
+                        },
+                        Err(e) => {
+                            ctx.send_message(userid, "❌ Such counter already exists.").await?;
+                            eprintln!("Error: {e}");
                         }
-                    } else {
-                        ctx.counters.insert(userid, HashMap::from([(name, counter)]));
                     }
-                    ctx.send_message(userid, answer).await?;
                 },
                 Event::Remind(reminder) => {
                     ctx.send_message(reminder.user, "✅ Reminder added.").await?;
@@ -491,18 +526,20 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 Event::Counters(user) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Counters:\n");
-                    if let Some(counters) = ctx.counters.get(&user) {
-                        for (name, Counter {description, count, ..})
-                            in {
-                                let mut c: Vec<_> = counters.iter().collect();
-                                c.sort_by(|&(_, x), &(_, y)| y.count.cmp(&x.count));
-                                c
-                            }
-                        {
-                            answer.push_str(&format!("  {name}: [{count}] {description}\n"));
-                        }
+                    for (name, count, description) in
+                        ctx.db.lock().await
+                        .prepare("SELECT name, count, description from Counters WHERE user = ?1")?
+                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                        .filter(|x| x.is_ok())
+                        .map(|x: Result<(String, u64, Option<String>), _>| x.unwrap())
+                    {
+                        let description = match &description {
+                            None => "_\\*no description\\*_",
+                            Some(desc) => desc,
+                        };
+                        answer.push_str(&format!("  {name}: [{count}] {description}\n"));
                     }
-                    ctx.send_message(user, &answer).await?;
+                    ctx.send_message_markdown(user, &answer).await?;
                 },
                 Event::ActiveReminders(user) => {
                     let mut answer = String::new();
@@ -551,6 +588,32 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
     Ok(())
 }
 
+fn init_db(p: &str) -> Result<Connection, Box<dyn std::error::Error>> {
+    let c = Connection::open(p)?;
+    c.execute("CREATE TABLE IF NOT EXISTS Reminders (
+id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
+user INTEGER NOT NULL,
+firetime TEXT NOT NULL,
+period INTEGER DEFAULT NULL,
+message TEXT
+)", ())?;
+    c.execute("CREATE TABLE IF NOT EXISTS ActiveReminders (
+message_id INTEGER PRIMARY KEY,
+user INTEGER NOT NULL,
+firetime TEXT NOT NULL,
+period INTEGER DEFAULT NULL,
+message TEXT
+)", ())?;
+    c.execute("CREATE TABLE IF NOT EXISTS Counters (
+user INTEGER NOT NULL,
+name TEXT NOT NULL,
+count INTEGER NOT NULL DEFAULT 0,
+description TEXT DEFAULT NULL,
+PRIMARY KEY (user, name)
+)", ())?;
+    Ok(c)
+}
+
 #[tokio::main]
 async fn main() {
     pretty_env_logger::init();
@@ -562,6 +625,7 @@ async fn main() {
                 .filter_map(|update: Update| update.from().cloned())
                 .branch(Message::filter_text().endpoint(text_message)));
 
+    let db = init_db("reminder.db").unwrap();
     let commands = Commands::init();
     commands.set_commands(&bot).await;
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Event>(100);
@@ -569,12 +633,9 @@ async fn main() {
     {
         let bot = bot.clone();
         tokio::spawn(async move {
-            let mut ctx = ReminderCtx {
-                bot,
-                reminders: BinaryHeap::new(),
-                counters: HashMap::new(),
-                active_reminders: HashMap::new(),
-                rx: &mut cmd_rx,
+            let mut ctx = match ReminderCtx::new(bot, &mut cmd_rx, db) {
+                Err(e) => panic!("Could not create reminder context: {e}"),
+                Ok(ctx) => ctx,
             };
             loop {
                 if let Err(e) = reminder_loop(&mut ctx).await {
