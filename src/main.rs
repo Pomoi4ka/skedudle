@@ -1,7 +1,7 @@
 use teloxide::{prelude::*, types::{
     User, BotCommand, InlineKeyboardButton,
-    InlineKeyboardMarkup, ParseMode
-}, utils::markdown::*};
+    InlineKeyboardMarkup, ParseMode, MessageId
+}};
 use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -114,26 +114,44 @@ struct Reminder {
     user: UserId,
     message: String,
     firetime: Instant,
-    period: Option<Duration>
+    period: Option<Duration>,
 }
 
 impl Reminder {
-    fn dismiss_button() -> InlineKeyboardMarkup {
-        let buttons: Vec<_> = vec![
-            ["Dismiss"]
-                .iter()
-                .map(|&x| InlineKeyboardButton::callback(x.to_owned(), x.to_owned()))
-                .collect::<Vec<_>>()];
-
-        InlineKeyboardMarkup::new(buttons)
+    fn new(
+        user: UserId,
+        message: String,
+        firetime: Instant,
+        period: Option<Duration>
+    ) -> Self
+    {
+        Self {
+            user,
+            message,
+            firetime,
+            period
+        }
     }
 
     async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) {
-        let _ = ctx.bot.send_message(self.user, format!("Reminder fired: {}", self.message))
-            .reply_markup(Self::dismiss_button()).await;
+        let dismiss_button = {
+            let buttons: Vec<_> = vec![
+                ["Dismiss"]
+                    .iter()
+                    .map(|&x| InlineKeyboardButton::callback(x.to_owned(), x.to_owned()))
+                    .collect::<Vec<_>>()];
+
+            InlineKeyboardMarkup::new(buttons)
+        };
+        let message = ctx.bot.send_message(self.user, format!("{}", self.message))
+            .reply_markup(dismiss_button).await;
         if let Some(period) = self.period {
             self.firetime += period;
             ctx.reminders.push(self.clone());
+        }
+
+        if let Ok(message) = message {
+            ctx.active_reminders.insert(message.id, self.clone());
         }
     }
 }
@@ -212,12 +230,12 @@ async fn add_reminder_dur(ctx: EventCtx<'_>, dur: Duration, period: Option<&str>
     } else {
         None
     };
-    ctx.tx.send(Event::Remind(Reminder {
-        user: ctx.user.id,
-        firetime: Instant::now() + dur,
-        message: ctx.args[2 + 2*(period_dur.is_some() as usize)..].join(" "),
-        period: period_dur
-    })).await.unwrap();
+    ctx.tx.send(Event::Remind(Reminder::new(
+        ctx.user.id,
+        ctx.args[2 + 2*(period_dur.is_some() as usize)..].join(" "),
+        Instant::now() + dur,
+        period_dur
+    ))).await.unwrap();
 }
 
 async fn add_reminder_at(ctx: EventCtx<'_>, time: &str, period: Option<&str>) {
@@ -370,6 +388,7 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
 
 struct ReminderCtx<'a> {
     bot: Bot,
+    active_reminders: HashMap<MessageId, Reminder>,
     reminders: BinaryHeap<Reminder>,
     counters: HashMap<UserId, HashMap<String, Counter>>,
     rx: &'a mut Receiver<Event>
@@ -384,8 +403,8 @@ impl<'a> ReminderCtx<'a> {
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
     tokio::select! {
         _ = sleep_for_reminder(&ctx.reminders) => {
-            if !ctx.reminders.is_empty() {
-                ctx.reminders.pop().unwrap().remind(ctx).await;
+            if let Some(mut reminder) = ctx.reminders.pop() {
+                reminder.remind(ctx).await;
             }
         },
         Some(resp) = ctx.rx.recv() => {
@@ -473,6 +492,9 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
     if let Some(ref data) = q.data {
         bot.answer_callback_query(q.id).await?;
+        if data != "Dismiss" {
+            return Ok(())
+        }
 
         if let Some(message) = q.message {
             bot.edit_message_text(message.chat().id, message.id(), "_\\*Dismissed\\*_")
@@ -504,6 +526,7 @@ async fn main() {
                 bot,
                 reminders: BinaryHeap::new(),
                 counters: HashMap::new(),
+                active_reminders: HashMap::new(),
                 rx: &mut cmd_rx,
             };
             loop {
