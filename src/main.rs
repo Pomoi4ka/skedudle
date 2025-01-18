@@ -1,4 +1,7 @@
-use teloxide::{prelude::*, types::{User, BotCommand}, requests::*, payloads::*};
+use teloxide::{prelude::*, types::{
+    User, BotCommand, InlineKeyboardButton,
+    InlineKeyboardMarkup, ParseMode
+}, utils::markdown::*};
 use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -115,8 +118,19 @@ struct Reminder {
 }
 
 impl Reminder {
+    fn dismiss_button() -> InlineKeyboardMarkup {
+        let buttons: Vec<_> = vec![
+            ["Dismiss"]
+                .iter()
+                .map(|&x| InlineKeyboardButton::callback(x.to_owned(), x.to_owned()))
+                .collect::<Vec<_>>()];
+
+        InlineKeyboardMarkup::new(buttons)
+    }
+
     async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) {
-        let _ = ctx.bot.send_message(self.user, format!("Reminder fired: {}", self.message)).await;
+        let _ = ctx.bot.send_message(self.user, format!("Reminder fired: {}", self.message))
+            .reply_markup(Self::dismiss_button()).await;
         if let Some(period) = self.period {
             self.firetime += period;
             ctx.reminders.push(self.clone());
@@ -456,14 +470,28 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
     }
 }
 
+async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
+    if let Some(ref data) = q.data {
+        bot.answer_callback_query(q.id).await?;
+
+        if let Some(message) = q.message {
+            bot.edit_message_text(message.chat().id, message.id(), "_\\*Dismissed\\*_")
+                .parse_mode(ParseMode::MarkdownV2).await?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     pretty_env_logger::init();
 
     let bot = Bot::from_env();
-    let schema = Update::filter_message()
-        .filter_map(|update: Update| update.from().cloned())
-        .branch(Message::filter_text().endpoint(text_message));
+    let schema = dptree::entry()
+        .branch(Update::filter_callback_query().endpoint(callback))
+        .branch(Update::filter_message()
+                .filter_map(|update: Update| update.from().cloned())
+                .branch(Message::filter_text().endpoint(text_message)));
 
     let commands = Commands::init();
     commands.set_commands(&bot).await;
