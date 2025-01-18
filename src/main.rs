@@ -9,6 +9,7 @@ use regex::Regex;
 use std::str::FromStr;
 use chrono::prelude::*;
 use std::sync::Arc;
+use std::fmt::Display;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -77,36 +78,53 @@ impl FromStr for Time {
     }
 }
 
-fn duration_to_string(dur: Duration) -> String {
-    let mut s = dur.as_secs();
-    let (mut w, mut d, mut h, mut m) = (0, 0, 0, 0);
-    while s >= 7*24*3600 {
-        w += 1;
-        s -= 7*24*3600;
+struct Fmt<T>(T);
+
+impl<T> Fmt<std::option::Option<T>> {
+    fn unwrap(&self) -> std::option::Option<Fmt<T>>
+    where T: Clone {
+        match &self.0 {
+            Some(n) => Some(Fmt(n.clone())),
+            None => None
+        }
     }
-    while s >= 24*3600 {
-        d += 1;
-        s -= 24*3600
-    }
-    while s >= 3600 {
-        h += 1;
-        s -= 3600
-    }
-    while s >= 60 {
-        m += 1;
-        s -= 60
-    }
-    let mut result = vec![];
-    if w > 0 { result.push(format!("{w} wks")); }
-    if d > 0 { result.push(format!("{d} dys")); }
-    if h > 0 { result.push(format!("{h} hrs")); }
-    if m > 0 { result.push(format!("{m} min")); }
-    if s > 0 { result.push(format!("{s} secs")); }
-    result.join(" ")
 }
 
-fn instant_to_string(ts: Instant) -> String {
-    format!("{}", (Local::now() + (ts - Instant::now())).format("%Y-%m-%d %H:%M:%S"))
+impl Display for Fmt<Instant> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
+        formatter.write_fmt(format_args!("{}", (Local::now() + (self.0 - Instant::now())).format("%Y-%m-%d %H:%M:%S")))?;
+        Ok(())
+    }
+}
+
+impl Display for Fmt<Duration> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
+        let mut s = self.0.as_secs();
+        let (mut w, mut d, mut h, mut m) = (0, 0, 0, 0);
+        while s >= 7*24*3600 {
+            w += 1;
+            s -= 7*24*3600;
+        }
+        while s >= 24*3600 {
+            d += 1;
+            s -= 24*3600
+        }
+        while s >= 3600 {
+            h += 1;
+            s -= 3600
+        }
+        while s >= 60 {
+            m += 1;
+            s -= 60
+        }
+        let mut result = vec![];
+        if w > 0 { result.push(format!("{w} wks")); }
+        if d > 0 { result.push(format!("{d} dys")); }
+        if h > 0 { result.push(format!("{h} hrs")); }
+        if m > 0 { result.push(format!("{m} min")); }
+        if s > 0 { result.push(format!("{s} secs")); }
+        formatter.write_str(&result.join(" "))
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -143,7 +161,12 @@ impl Reminder {
 
             InlineKeyboardMarkup::new(buttons)
         };
-        let message = ctx.bot.send_message(self.user, format!("{}", self.message))
+        let message = match self.message.as_str() {
+            "" => "_\\*no message\\*_",
+            _ => &self.message
+        };
+        let message = ctx.bot.send_message(self.user, format!("{}", message))
+            .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(dismiss_button).await;
         if let Some(period) = self.period {
             self.firetime += period;
@@ -169,6 +192,7 @@ enum Event {
     RemoveReminder(UserId, Vec<u32>),
     Remind(Reminder),
     Reminders(UserId),
+    ActiveReminders(UserId),
     Inc(UserId, String),
 }
 
@@ -315,13 +339,15 @@ enum CommandEnums {
     Reminders,
     Remind,
     NewCounter,
-    Counters
+    Counters,
+    ActiveReminders
 }
 
 impl Commands<'_> {
     fn init() -> Arc<Self> {
         Arc::new(Self{
             commands: HashMap::from([
+                ("/activereminders", (CommandEnums::ActiveReminders, "Lists active reminders")),
                 ("/removereminder", (CommandEnums::RemoveReminder, "Remove reminder by specified id")),
                 ("/reminders", (CommandEnums::Reminders, "List active reminders")),
                 ("/remind", (CommandEnums::Remind, "Create reminder")),
@@ -344,6 +370,7 @@ impl CommandEnums {
             Self::Remind         => remind(ctx).await,
             Self::NewCounter     => new_counter(ctx).await,
             Self::Counters       => list_counters(ctx).await,
+            Self::ActiveReminders => ctx.tx.send(Event::ActiveReminders(ctx.user.id)).await.unwrap(),
         }
     }
 }
@@ -395,12 +422,18 @@ struct ReminderCtx<'a> {
 }
 
 impl<'a> ReminderCtx<'a> {
-    async fn send_message(&self, id: UserId, message: String) {
-        let _ = self.bot.send_message(id, message).await;
+    async fn send_message(&self, id: UserId, message: &str) -> Result<Message, Error> {
+        Ok(self.bot.send_message(id, message).await?)
+    }
+
+    async fn send_message_markdown(&self, id: UserId, message: &str) -> Result<Message, Error>
+    {
+        let escape = |x: &str| x.replace("-", "\\-");
+        Ok(self.bot.send_message(id, escape(message)).parse_mode(ParseMode::MarkdownV2).await?)
     }
 }
 
-async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
+async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
     tokio::select! {
         _ = sleep_for_reminder(&ctx.reminders) => {
             if let Some(mut reminder) = ctx.reminders.pop() {
@@ -422,7 +455,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                         orems.remove(*x as usize);
                     });
                     ctx.reminders.append(&mut BinaryHeap::from(orems));
-                    ctx.send_message(user, "✅ Removed reminders".to_string()).await;
+                    ctx.send_message(user, &"✅ Removed reminders").await?;
                 },
                 Event::Reminders(user) => {
                     let mut answer = String::new();
@@ -433,13 +466,13 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                         .filter(|x| x.user == user)
                         .enumerate()
                     {
-                        answer.push_str(&format!("  🕒 {i}: {message} fires at {}", instant_to_string(*firetime)).to_string());
+                        answer.push_str(&format!("  🕒 {i}: {message} fires at {}", Fmt(*firetime)));
                         if let Some(period) = period {
-                            answer.push_str(&format!(" 🔃 {}", duration_to_string(*period)).to_string());
+                            answer.push_str(&format!(" 🔃 {}", Fmt(*period)));
                         }
                         answer.push_str("\n");
                     }
-                    ctx.send_message(user, answer).await;
+                    ctx.send_message(user, &answer).await?;
                 },
                 Event::Inc(userid, name) => {
                     let mut message = format!("❌ No such counter {name}");
@@ -449,7 +482,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                             counter.count += 1;
                         }
                     }
-                    ctx.send_message(userid, message).await;
+                    ctx.send_message(userid, &message).await?;
                 },
                 Event::CreateCounter(userid, name, counter) => {
                     let mut answer = "✅ Counter added.";
@@ -462,10 +495,10 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                     } else {
                         ctx.counters.insert(userid, HashMap::from([(name, counter)]));
                     }
-                    ctx.send_message(userid, answer.to_string()).await;
+                    ctx.send_message(userid, answer).await?;
                 },
                 Event::Remind(reminder) => {
-                    ctx.send_message(reminder.user, "✅ Reminder added.".to_string()).await;
+                    ctx.send_message(reminder.user, "✅ Reminder added.").await?;
                     ctx.reminders.push(reminder)
                 },
                 Event::Counters(user) => {
@@ -479,14 +512,37 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) {
                                 c
                             }
                         {
-                            answer.push_str(&format!("  {name}: [{count}] {description}\n").to_string());
+                            answer.push_str(&format!("  {name}: [{count}] {description}\n"));
                         }
                     }
-                    ctx.send_message(user, answer).await;
+                    ctx.send_message(user, &answer).await?;
+                },
+                Event::ActiveReminders(user) => {
+                    let mut answer = String::new();
+                    answer.push_str("📄 Active reminders:\n");
+                    for Reminder {
+                        message,
+                        firetime,
+                        period,
+                        ..
+                    } in ctx.active_reminders
+                        .iter()
+                        .map(|(_, reminder)| reminder)
+                        .filter(|reminder| reminder.user == user)
+                    {
+                        let message = match message.as_str() {
+                            "" => "_\\*no message\\*_",
+                            _ => &message
+                        };
+                        let period = Fmt(*period).unwrap().map_or("".into(), |x| format!(" every {x}"));
+                        answer.push_str(&format!("  fires at {}{}: {message}\n", Fmt(*firetime), period));
+                    }
+                    ctx.send_message_markdown(user, &answer).await?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
@@ -530,7 +586,9 @@ async fn main() {
                 rx: &mut cmd_rx,
             };
             loop {
-                reminder_loop(&mut ctx).await;
+                if let Err(e) = reminder_loop(&mut ctx).await {
+                    eprintln!("Remider loop returned error: {e}");
+                }
             }
         });
     }
