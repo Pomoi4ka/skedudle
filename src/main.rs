@@ -306,13 +306,10 @@ async fn remove_reminder(ctx: EventCtx<'_>) {
             let ids = ctx.args
                 .iter()
                 .map(|x| x.parse::<u32>())
-                .filter(|x| x.is_ok())
-                .map(|x| x.unwrap())
-                .collect::<Vec<u32>>();
-            if ids.len() != ctx.args.len() {
-                ctx.send_message("❌ Some id is in incorrect form".to_string()).await;
-            } else {
-                ctx.tx.send(Event::RemoveReminder(ctx.user.id, ids)).await.unwrap();
+                .collect::<Result<Vec<u32>, _>>();
+            match ids {
+                Err(_) => ctx.send_message("❌ Some id is in incorrect form".to_string()).await,
+                Ok(ids) => ctx.tx.send(Event::RemoveReminder(ctx.user.id, ids)).await.unwrap(),
             }
         },
         [] => ctx.send_message("⚠ Expected ids of the reminders".to_string()).await,
