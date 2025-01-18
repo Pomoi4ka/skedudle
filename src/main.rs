@@ -100,12 +100,12 @@ impl Display for Fmt<Instant> {
 impl Display for Fmt<Duration> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         let s = self.0.as_secs();
-        let (w, d, h, m) = (
-            s / 7*24*3600,
-            s / 24*3600,
-            s / 3600,
-            s / 60);
-        let s = s % 60;
+        let (w, d, h, m, s) = (
+            s / (7*24*3600),
+            (s / (24*3600)) % 7,
+            (s / 3600) % 24,
+            (s / 60) % 60,
+            s % 60);
         let mut result = vec![];
         if w > 0 { result.push(format!("{w} wks")); }
         if d > 0 { result.push(format!("{d} dys")); }
