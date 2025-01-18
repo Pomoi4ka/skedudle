@@ -183,6 +183,7 @@ struct Counter {
 enum Event {
     Counters(UserId),
     CreateCounter(UserId, Counter),
+    RemoveCounter(UserId, Vec<String>),
     RemoveReminder(UserId, Vec<u32>),
     Remind(Reminder),
     Reminders(UserId),
@@ -332,7 +333,8 @@ enum CommandEnums {
     Remind,
     NewCounter,
     Counters,
-    ActiveReminders
+    ActiveReminders,
+    RemoveCounter
 }
 
 impl Commands<'_> {
@@ -345,6 +347,7 @@ impl Commands<'_> {
                 ("/remind", (CommandEnums::Remind, "Create reminder")),
                 ("/createcounter", (CommandEnums::NewCounter, "Create a new counter")),
                 ("/counters", (CommandEnums::Counters, "List counters")),
+                ("/removecounter", (CommandEnums::RemoveCounter, "Remove counter by name"))
             ])
         })
     }
@@ -363,6 +366,9 @@ impl CommandEnums {
             Self::NewCounter     => new_counter(ctx).await,
             Self::Counters       => list_counters(ctx).await,
             Self::ActiveReminders => ctx.tx.send(Event::ActiveReminders(ctx.user.id)).await.unwrap(),
+            Self::RemoveCounter  => ctx.tx.send(
+                Event::RemoveCounter(ctx.user.id, ctx.args.iter()
+                                     .map(|x| x.to_string()).collect())).await.unwrap(),
         }
     }
 }
@@ -427,7 +433,7 @@ impl<'a> ReminderCtx<'a> {
         })
     }
 
-    async fn register_new_counter(&mut self, user: UserId, counter: Counter) -> Result<(), Error> {
+    async fn register_new_counter(&self, user: UserId, counter: Counter) -> Result<(), Error> {
         self.db.lock().await
             .execute("INSERT INTO Counters (user, name, description) VALUES (?1, ?2, ?3)",
                      params![
@@ -438,6 +444,13 @@ impl<'a> ReminderCtx<'a> {
                              desc => Some(desc),
                          }
                      ])?;
+        Ok(())
+    }
+
+    async fn delete_counter(&self, user: UserId, name: &str) -> Result<(), Error> {
+        self.db.lock().await
+            .execute("DELETE FROM Counters WHERE user = ?1 AND name = ?2",
+            params![user.0, name])?;
         Ok(())
     }
 
@@ -502,22 +515,14 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 Event::Inc(user, name) => {
                     ctx.send_message(user, &match ctx.increment_counter(user, &name).await {
                         Ok(count) => format!("{}", count),
-                        Err(err) => {
-                            println!("{}", err);
-                            format!("❌ No such counter {name}")
-                        },
+                        Err(_) => format!("❌ No such counter {name}"),
                     }).await?;
                 },
                 Event::CreateCounter(userid, counter) => {
                     match ctx.register_new_counter(userid, counter).await {
-                        Ok(_) => {
-                            ctx.send_message(userid, "✅ Counter added.").await?;
-                        },
-                        Err(e) => {
-                            ctx.send_message(userid, "❌ Such counter already exists.").await?;
-                            eprintln!("Error: {e}");
-                        }
-                    }
+                        Ok(_) => ctx.send_message(userid, "✅ Counter added."),
+                        Err(_) => ctx.send_message(userid, "❌ Such counter already exists."),
+                    }.await?;
                 },
                 Event::Remind(reminder) => {
                     ctx.send_message(reminder.user, "✅ Reminder added.").await?;
@@ -562,6 +567,17 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         answer.push_str(&format!("  fires at {}{}: {message}\n", Fmt(*firetime), period));
                     }
                     ctx.send_message_markdown(user, &answer).await?;
+                },
+                Event::RemoveCounter(user, names) => {
+                    match {
+                        for name in names {
+                            ctx.delete_counter(user, &name).await?;
+                        }
+                        Ok::<(), Error>(())
+                    } {
+                        Ok(_) => ctx.send_message(user, "✅ Counters removed."),
+                        Err(_) => ctx.send_message(user, "❌ Some counters weren't found."),
+                    }.await?;
                 },
                 Event::Dismiss(message_id) => {
                     ctx.active_reminders.remove(&message_id);
