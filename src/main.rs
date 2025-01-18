@@ -194,6 +194,7 @@ enum Event {
     Reminders(UserId),
     ActiveReminders(UserId),
     Inc(UserId, String),
+    Dismiss(MessageId),
 }
 
 impl PartialOrd for Reminder {
@@ -538,6 +539,9 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         answer.push_str(&format!("  fires at {}{}: {message}\n", Fmt(*firetime), period));
                     }
                     ctx.send_message_markdown(user, &answer).await?;
+                },
+                Event::Dismiss(message_id) => {
+                    ctx.active_reminders.remove(&message_id);
                 }
             }
         }
@@ -555,6 +559,7 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
         if let Some(message) = q.message {
             bot.edit_message_text(message.chat().id, message.id(), "_\\*Dismissed\\*_")
                 .parse_mode(ParseMode::MarkdownV2).await?;
+            tx.send(Event::Dismiss(message.id())).await.unwrap();
         }
     }
     Ok(())
