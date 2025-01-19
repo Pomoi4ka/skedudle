@@ -442,16 +442,17 @@ async fn text_message(bot: Bot, user: User, commands: Arc<Commands<'_>>, tx: Sen
         tx: &tx,
         args: &args
     };
-    match &command[0..1] {
-        "/" => {
+    match command.chars().next() {
+        Some('/') => {
             if let Some(command) = commands.commands.get(command) {
                 command.0.run(command_ctx).await;
             } else {
                 command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
             }
         },
-        "!" => tx.send(Event::Inc(user.id, command[1..].to_string())).await.unwrap(),
-        &_ => command_ctx.send_message(format!("❌ Unknown prefix: {}", &command[0..1])).await
+        Some('!') => tx.send(Event::Inc(user.id, command[1..].to_string())).await.unwrap(),
+        Some(unknown) => command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await,
+        None => panic!("Should never happen"),
     }
 
     Ok(())
