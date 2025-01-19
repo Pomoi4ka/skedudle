@@ -527,6 +527,14 @@ impl<'a> ReminderCtx<'a> {
         })
     }
 
+    async fn dismiss_message(&self, user_id: UserId, message_id: MessageId) -> Result<(), Error> {
+        self.bot.edit_message_text(user_id, message_id, "_\\*Dismissed\\*_")
+            .parse_mode(ParseMode::MarkdownV2).await?;
+        self.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
+                                    params![message_id.0, user_id.0])?;
+        Ok(())
+    }
+
     async fn register_new_counter(&self, user: UserId, counter: Counter) -> Result<(), Error> {
         self.db.lock().await
             .execute("INSERT INTO Counters (user, name, description) VALUES (?1, ?2, ?3)",
@@ -748,8 +756,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     }).await?;
                 },
                 Event::Dismiss(user, message_id) => {
-                    ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
-                                                params![message_id.0, user.0])?;
+                    ctx.dismiss_message(user, message_id).await?;
                 },
                 Event::ScheduleSubscribe(user) => {
                     let msg = match ctx.db.lock().await
@@ -773,12 +780,15 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     ctx.send_message(user, &format_schedule(&fetch_schedule().await?)).await?;
                 },
                 Event::DismissAll(user) => {
-                    let msg = format!("{} active reminders dismissed", ctx.db.lock().await
-                                      .query_row("SELECT COUNT(user) from ActiveReminders WHERE user = ?1",
-                                                 params![user.0], |row| row.get::<usize, u64>(0))?);
-                    ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE user = ?1",
-                                                params![user.0])?;
-
+                    let active: Vec<(u64, i32)> = ctx.db.lock().await
+                        .prepare("SELECT user, message_id FROM ActiveReminders WHERE user = ?1")?
+                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .filter_map(|x| x.ok())
+                        .collect();
+                    for &(user, message) in &active {
+                        ctx.dismiss_message(UserId(user), MessageId(message)).await?;
+                    }
+                    let msg = format!("{} active reminders dismissed", active.len());
                     ctx.send_message(user, &msg).await?;
             },
             }
@@ -815,8 +825,6 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
         }
 
         if let Some(message) = q.message {
-            bot.edit_message_text(message.chat().id, message.id(), "_\\*Dismissed\\*_")
-                .parse_mode(ParseMode::MarkdownV2).await?;
             tx.send(Event::Dismiss(q.from.id, message.id())).await.unwrap();
         }
     }
