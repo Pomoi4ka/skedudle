@@ -15,6 +15,20 @@ use tokio::sync::Mutex;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn escape_service(s: &str) -> String {
+    const CHARS: [char; 10] = [
+        '>', '#', '+', '-', '=', '|', '{', '}', '.', '!'
+    ];
+
+    s.chars().fold(String::with_capacity(s.len()), |mut s, c| {
+        if CHARS.contains(&c) {
+            s.push('\\');
+        }
+        s.push(c);
+        s
+    })
+}
+
 #[derive(Debug)]
 struct Time {
     day: Option<u32>,
@@ -51,11 +65,11 @@ impl Time {
                        - Local::now()).num_seconds();
             }
         }
-        Ok(if dt < 0 {
-            Duration::ZERO
+        if dt < 0 {
+            Err("Negative duration")
         } else {
-            Duration::from_secs(dt.try_into().unwrap())
-        })
+            Ok(Duration::from_secs(dt.try_into().unwrap()))
+        }
     }
 }
 
@@ -89,6 +103,13 @@ impl<T> Fmt<std::option::Option<T>> {
             Some(n) => Some(Fmt(n.clone())),
             None => None
         }
+    }
+}
+
+fn timestamp_to_string(ts: i64) -> String {
+    match Local.timestamp_opt(ts, 0) {
+        chrono::LocalResult::None => "\\*died\\*".to_string(),
+        time => time.unwrap().format("%Y-%m-%d %H:%M:%S").to_string(),
     }
 }
 
@@ -171,7 +192,7 @@ impl Reminder {
             "" => "_\\*no message\\*_",
             _ => &self.message
         };
-        let message = ctx.bot.send_message(self.user, format!("{}", message))
+        let message = ctx.bot.send_message(self.user, escape_service(message))
             .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(dismiss_button).await;
         let _ = if let Some(period) = self.period {
@@ -186,8 +207,18 @@ impl Reminder {
                          params![self.id])
         };
 
-        if let Ok(message) = message {
-            ctx.active_reminders.insert(message.id, self.clone());
+        match message {
+            Ok(message) => {
+                let _ = ctx.db.lock().await
+                    .execute("INSERT INTO ActiveReminders VALUES (?1, ?2, ?3, ?4, ?5)",
+                             params![message.id.0, self.user.0, instant_to_timestamp(self.firetime),
+                                     self.period.map(|x| x.as_secs()),
+                                     match self.message.as_str() {
+                                         "" => None,
+                                         _ => Some(&self.message)
+                                     }]);
+            },
+            Err(e) => eprintln!("Failed to send the message: {e}"),
         }
     }
 }
@@ -209,7 +240,7 @@ enum Event {
     Reminders(UserId),
     ActiveReminders(UserId),
     Inc(UserId, String),
-    Dismiss(MessageId),
+    Dismiss(UserId, MessageId),
 }
 
 impl PartialOrd for Reminder {
@@ -240,6 +271,9 @@ impl<'a> EventCtx<'a> {
 fn parse_duration(duration: &str) -> Option<Duration> {
     let mut d = Duration::ZERO;
     let parts: Vec<_> = duration.split_inclusive(|x: char| !x.is_digit(10)).collect();
+    if parts.is_empty() {
+        return None
+    }
     for part in parts {
         let (num, suffix) = part.split_at(part.len() - 1);
         let num = num.parse();
@@ -256,7 +290,7 @@ fn parse_duration(duration: &str) -> Option<Duration> {
             &_ => return None
         }
     }
-    if d == Duration::ZERO { None } else { Some(d) }
+    Some(d)
 }
 
 async fn add_reminder_dur(ctx: EventCtx<'_>, dur: Duration, period: Option<&str>) {
@@ -433,7 +467,6 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
 
 struct ReminderCtx<'a> {
     bot: Bot,
-    active_reminders: HashMap<MessageId, Reminder>,
     reminders: BinaryHeap<Reminder>,
     rx: &'a mut Receiver<Event>,
     db: Mutex<Connection>
@@ -441,7 +474,6 @@ struct ReminderCtx<'a> {
 
 impl<'a> ReminderCtx<'a> {
     fn new(bot: Bot, rx: &'a mut Receiver<Event>, db: Connection) -> Result<Self, Box<dyn std::error::Error>> {
-        let active_reminders = HashMap::new();
         let reminders =
             BinaryHeap::from_iter(
                 db.prepare("SELECT * FROM Reminders")?
@@ -460,7 +492,6 @@ impl<'a> ReminderCtx<'a> {
             bot,
             rx,
             db: db.into(),
-            active_reminders,
             reminders,
         })
     }
@@ -498,8 +529,7 @@ impl<'a> ReminderCtx<'a> {
 
     async fn send_message_markdown(&self, id: UserId, message: &str) -> Result<Message, Error>
     {
-        let escape = |x: &str| x.replace("-", "\\-");
-        Ok(self.bot.send_message(id, escape(message)).parse_mode(ParseMode::MarkdownV2).await?)
+        Ok(self.bot.send_message(id, escape_service(message)).parse_mode(ParseMode::MarkdownV2).await?)
     }
 }
 
@@ -594,22 +624,20 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 Event::ActiveReminders(user) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Active reminders:\n");
-                    for Reminder {
-                        message,
-                        firetime,
-                        period,
-                        ..
-                    } in ctx.active_reminders
-                        .iter()
-                        .map(|(_, reminder)| reminder)
-                        .filter(|reminder| reminder.user == user)
+                    for (message, firetime, period)
+                        in ctx.db.lock().await
+                        .prepare("SELECT message, firetime, period FROM ActiveReminders WHERE user = ?1")?
+                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                        .filter(|x| x.is_ok())
+                        .map(|x: Result<(Option<String>, i64, Option<u64>), _>| x.unwrap())
                     {
-                        let message = match message.as_str() {
-                            "" => "_\\*no message\\*_",
-                            _ => &message
+                        let message = match &message {
+                            None => "_\\*no message\\*_",
+                            Some(message) => message
                         };
-                        let period = Fmt(*period).unwrap().map_or("".into(), |x| format!(" every {x}"));
-                        answer.push_str(&format!("  fires at {}{}: {message}\n", Fmt(*firetime), period));
+                        let period = Fmt(period.map(|x| Duration::from_secs(x)))
+                            .unwrap().map_or("".into(), |x| format!(" every {x}"));
+                        answer.push_str(&format!("  fires at {}{}: {message}\n", timestamp_to_string(firetime), period));
                     }
                     ctx.send_message_markdown(user, &answer).await?;
                 },
@@ -624,8 +652,9 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         Err(_) => ctx.send_message(user, "❌ Some counters weren't found."),
                     }.await?;
                 },
-                Event::Dismiss(message_id) => {
-                    ctx.active_reminders.remove(&message_id);
+                Event::Dismiss(user, message_id) => {
+                    ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
+                                                params![message_id.0, user.0])?;
                 }
             }
         }
@@ -643,7 +672,7 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
         if let Some(message) = q.message {
             bot.edit_message_text(message.chat().id, message.id(), "_\\*Dismissed\\*_")
                 .parse_mode(ParseMode::MarkdownV2).await?;
-            tx.send(Event::Dismiss(message.id())).await.unwrap();
+            tx.send(Event::Dismiss(q.from.id, message.id())).await.unwrap();
         }
     }
     Ok(())
@@ -659,11 +688,12 @@ period INTEGER,
 message TEXT
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS ActiveReminders (
-message_id INTEGER PRIMARY KEY,
+message_id INTEGER NOT NULL,
 user INTEGER NOT NULL,
 firetime INTEGER NOT NULL,
-period INTEGER DEFAULT NULL,
-message TEXT
+period INTEGER,
+message TEXT,
+PRIMARY KEY (message_id, user)
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS Counters (
 user INTEGER NOT NULL,
