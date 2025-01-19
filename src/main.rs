@@ -513,8 +513,8 @@ impl<'a> ReminderCtx<'a> {
 
     async fn delete_counter(&self, user: UserId, name: &str) -> Result<(), Error> {
         self.db.lock().await
-            .execute("DELETE FROM Counters WHERE user = ?1 AND name = ?2",
-            params![user.0, name])?;
+            .query_row("DELETE FROM Counters WHERE user = ?1 AND name = ?2 RETURNING count",
+                       params![user.0, name], |row| row.get::<usize, u64>(0))?;
         Ok(())
     }
 
@@ -643,15 +643,16 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     ctx.send_message_markdown(user, &answer).await?;
                 },
                 Event::RemoveCounter(user, names) => {
-                    match {
-                        for name in names {
-                            ctx.delete_counter(user, &name).await?;
+                    let mut failed = vec![];
+                    for name in names {
+                        if ctx.delete_counter(user, &name).await.is_err() {
+                            failed.push(name);
                         }
-                        Ok::<(), Error>(())
-                    } {
-                        Ok(_) => ctx.send_message(user, "✅ Counters removed."),
-                        Err(_) => ctx.send_message(user, "❌ Some counters weren't found."),
-                    }.await?;
+                    }
+                    ctx.send_message(user, &match failed[..] {
+                        [] => "✅ Counters removed.".to_string(),
+                        [..] => format!("❌ Counters `{}` weren't found.", failed.join(", ")),
+                    }).await?;
                 },
                 Event::Dismiss(user, message_id) => {
                     ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
