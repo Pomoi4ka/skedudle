@@ -552,16 +552,23 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         .map(|x| x.clone())
                         .collect::<Vec<_>>();
                     ctx.reminders.retain(|x| x.user != user);
+                    let mut failed: Vec<usize> = vec![];
                     for x in rems {
                         let x = x as usize;
                         if x < orems.len() {
-                            ctx.db.lock().await.execute("DELETE FROM Reminders WHERE id = ?1",
-                                                        params![orems[x].id])?;
+                            ctx.db.lock().await
+                                .execute("DELETE FROM Reminders WHERE id = ?1",
+                                         params![orems[x].id])?;
                             orems.remove(x);
+                        } else {
+                            failed.push(x);
                         }
                     }
                     ctx.reminders.append(&mut BinaryHeap::from(orems));
-                    ctx.send_message(user, &"✅ Removed reminders").await?;
+                    ctx.send_message(user, &match failed[..] {
+                        [] => "✅ Removed reminders".to_string(),
+                        _ => format!("⚠ Invalid indecies: {}", failed.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")),
+                    }).await?;
                 },
                 Event::Reminders(user) => {
                     let mut answer = String::new();
