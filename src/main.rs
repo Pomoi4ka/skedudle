@@ -243,6 +243,7 @@ enum Event {
     ActiveReminders(UserId),
     Inc(UserId, String),
     Dismiss(UserId, MessageId),
+    DismissAll(UserId),
     ScheduleSubscribe(UserId),
     ScheduleUnsubscribe(UserId),
     Schedule(UserId),
@@ -405,22 +406,24 @@ enum CommandEnums {
     ScheduleSubscribe,
     ScheduleUnsubscribe,
     Schedule,
+    DismissAll,
 }
 
 impl Commands<'_> {
     fn init() -> Arc<Self> {
         Arc::new(Self{
             commands: HashMap::from([
-                ("/activereminders", (CommandEnums::ActiveReminders, "List reminders that wasn't dismissed")),
-                ("/removereminder", (CommandEnums::RemoveReminder, "Remove reminder by specified id")),
-                ("/reminders", (CommandEnums::Reminders, "List active reminders")),
-                ("/remind", (CommandEnums::Remind, "Create reminder")),
-                ("/createcounter", (CommandEnums::NewCounter, "Create a new counter")),
-                ("/counters", (CommandEnums::Counters, "List counters")),
-                ("/removecounter", (CommandEnums::RemoveCounter, "Remove counter by name")),
-                ("/schedulesubscribe", (CommandEnums::ScheduleSubscribe, "Subscribe for schedule updates")),
-                ("/scheduleunsubscribe", (CommandEnums::ScheduleUnsubscribe, "Unsubscribe for schedule updates")),
-                ("/schedule", (CommandEnums::Schedule, "Send current schedule")),
+                ("/dismissall",          (CommandEnums::DismissAll,           "Dismiss all acitive reminders")),
+                ("/activereminders",     (CommandEnums::ActiveReminders,      "List reminders that wasn't dismissed")),
+                ("/removereminder",      (CommandEnums::RemoveReminder,       "Remove reminder by specified id")),
+                ("/reminders",           (CommandEnums::Reminders,            "List active reminders")),
+                ("/remind",              (CommandEnums::Remind,               "Create reminder")),
+                ("/createcounter",       (CommandEnums::NewCounter,           "Create a new counter")),
+                ("/counters",            (CommandEnums::Counters,             "List counters")),
+                ("/removecounter",       (CommandEnums::RemoveCounter,        "Remove counter by name")),
+                ("/schedulesubscribe",   (CommandEnums::ScheduleSubscribe,    "Subscribe for schedule updates")),
+                ("/scheduleunsubscribe", (CommandEnums::ScheduleUnsubscribe,  "Unsubscribe for schedule updates")),
+                ("/schedule",            (CommandEnums::Schedule,             "Send current schedule")),
             ])
         })
     }
@@ -433,18 +436,19 @@ impl Commands<'_> {
 impl CommandEnums {
     async fn run(&self, ctx: EventCtx<'_>) {
         match self {
-            Self::RemoveReminder => remove_reminder(ctx).await,
-            Self::Reminders      => ctx.tx.send(Event::Reminders(ctx.user.id)).await.unwrap(),
-            Self::Remind         => remind(ctx).await,
-            Self::NewCounter     => new_counter(ctx).await,
-            Self::Counters       => list_counters(ctx).await,
-            Self::ActiveReminders => ctx.tx.send(Event::ActiveReminders(ctx.user.id)).await.unwrap(),
-            Self::RemoveCounter  => ctx.tx.send(
+            Self::RemoveReminder      => remove_reminder(ctx).await,
+            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.user.id)).await.unwrap(),
+            Self::Remind              => remind(ctx).await,
+            Self::NewCounter          => new_counter(ctx).await,
+            Self::Counters            => list_counters(ctx).await,
+            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.user.id)).await.unwrap(),
+            Self::RemoveCounter       => ctx.tx.send(
                 Event::RemoveCounter(ctx.user.id, ctx.args.iter()
                                      .map(|x| x.to_string()).collect())).await.unwrap(),
-            Self::ScheduleSubscribe => schedule_subscribe(ctx).await,
+            Self::ScheduleSubscribe   => schedule_subscribe(ctx).await,
             Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
-            Self::Schedule => ctx.tx.send(Event::Schedule(ctx.user.id)).await.unwrap(),
+            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.user.id)).await.unwrap(),
+            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.user.id)).await.unwrap(),
         }
     }
 }
@@ -767,7 +771,16 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 },
                 Event::Schedule(user) => {
                     ctx.send_message(user, &format_schedule(&fetch_schedule().await?)).await?;
-                }
+                },
+                Event::DismissAll(user) => {
+                    let msg = format!("{} active reminders dismissed", ctx.db.lock().await
+                                      .query_row("SELECT COUNT(user) from ActiveReminders WHERE user = ?1",
+                                                 params![user.0], |row| row.get::<usize, u64>(0))?);
+                    ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE user = ?1",
+                                                params![user.0])?;
+
+                    ctx.send_message(user, &msg).await?;
+            },
             }
         }
     }
