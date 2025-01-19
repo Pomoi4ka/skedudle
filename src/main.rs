@@ -118,9 +118,22 @@ impl Display for Fmt<Duration> {
     }
 }
 
+fn timestamp_to_instant(ts: i64) -> Instant {
+    let s = ts - Local::now().timestamp();
+    if s > 0 {
+        Instant::now() + Duration::from_secs(s as u64)
+    } else {
+        Instant::now()
+    }
+}
+
+fn instant_to_timestamp(i: Instant) -> i64 {
+    Local::now().timestamp() + ((i - Instant::now()).as_secs() as i64)
+}
+
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Reminder {
-    id: Option<u64>,
+    id: u64,
     user: UserId,
     message: String,
     firetime: Instant,
@@ -136,7 +149,7 @@ impl Reminder {
     ) -> Self
     {
         Self {
-            id: None,
+            id: 0,
             user,
             message,
             firetime,
@@ -161,10 +174,17 @@ impl Reminder {
         let message = ctx.bot.send_message(self.user, format!("{}", message))
             .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(dismiss_button).await;
-        if let Some(period) = self.period {
+        let _ = if let Some(period) = self.period {
             self.firetime += period;
             ctx.reminders.push(self.clone());
-        }
+            ctx.db.lock().await
+                .execute("UPDATE Reminders SET firetime = ?2 WHERE id = ?1",
+                         params![self.id, instant_to_timestamp(self.firetime)])
+        } else {
+            ctx.db.lock().await
+                .execute("DELETE FROM Reminders WHERE id = ?1",
+                         params![self.id])
+        };
 
         if let Ok(message) = message {
             ctx.active_reminders.insert(message.id, self.clone());
@@ -422,7 +442,19 @@ struct ReminderCtx<'a> {
 impl<'a> ReminderCtx<'a> {
     fn new(bot: Bot, rx: &'a mut Receiver<Event>, db: Connection) -> Result<Self, Box<dyn std::error::Error>> {
         let active_reminders = HashMap::new();
-        let reminders = BinaryHeap::new();
+        let reminders =
+            BinaryHeap::from_iter(
+                db.prepare("SELECT * FROM Reminders")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+                    .map(|x| x.unwrap())
+                    .map(|(id, user, firetime, period, message):
+                         (u64, u64, i64, Option<u64>, Option<String>) | Reminder {
+                             id,
+                             user: UserId(user),
+                             firetime: timestamp_to_instant(firetime),
+                             period: period.map(Duration::from_secs),
+                             message: message.unwrap_or("".to_string())
+                         }));
 
         Ok(Self {
             bot,
@@ -489,9 +521,14 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         .map(|x| x.clone())
                         .collect::<Vec<_>>();
                     ctx.reminders.retain(|x| x.user != user);
-                    rems.iter().for_each(|x| if (*x as usize) < orems.len() {
-                        orems.remove(*x as usize);
-                    });
+                    for x in rems {
+                        let x = x as usize;
+                        if x < orems.len() {
+                            ctx.db.lock().await.execute("DELETE FROM Reminders WHERE id = ?1",
+                                                        params![orems[x].id])?;
+                            orems.remove(x);
+                        }
+                    }
                     ctx.reminders.append(&mut BinaryHeap::from(orems));
                     ctx.send_message(user, &"✅ Removed reminders").await?;
                 },
@@ -524,9 +561,17 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         Err(_) => ctx.send_message(userid, "❌ Such counter already exists."),
                     }.await?;
                 },
-                Event::Remind(reminder) => {
+                Event::Remind(mut reminder) => {
                     ctx.send_message(reminder.user, "✅ Reminder added.").await?;
-                    ctx.reminders.push(reminder)
+                    ctx.db.lock().await
+                        .query_row("INSERT INTO Reminders (user, firetime, period, message) VALUES (?1, ?2, ?3, ?4) RETURNING id",
+                                   params![reminder.user.0, instant_to_timestamp(reminder.firetime),
+                                           reminder.period.map(|x| x.as_secs()),
+                                           match reminder.message.as_str() {
+                                               "" => None,
+                                               _ => Some(reminder.message.as_str()),
+                                           }], |row| row.get(0)).map(|x: u64| reminder.id = x)?;
+                    ctx.reminders.push(reminder);
                 },
                 Event::Counters(user) => {
                     let mut answer = String::new();
@@ -609,14 +654,14 @@ fn init_db(p: &str) -> Result<Connection, Box<dyn std::error::Error>> {
     c.execute("CREATE TABLE IF NOT EXISTS Reminders (
 id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
 user INTEGER NOT NULL,
-firetime TEXT NOT NULL,
-period INTEGER DEFAULT NULL,
+firetime INTEGER NOT NULL,
+period INTEGER,
 message TEXT
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS ActiveReminders (
 message_id INTEGER PRIMARY KEY,
 user INTEGER NOT NULL,
-firetime TEXT NOT NULL,
+firetime INTEGER NOT NULL,
 period INTEGER DEFAULT NULL,
 message TEXT
 )", ())?;
