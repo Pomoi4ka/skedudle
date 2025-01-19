@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::fmt::Display;
 use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
+use scraper::{Html, Selector};
+use std::hash::{RandomState, BuildHasher};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -241,6 +243,9 @@ enum Event {
     ActiveReminders(UserId),
     Inc(UserId, String),
     Dismiss(UserId, MessageId),
+    ScheduleSubscribe(UserId),
+    ScheduleUnsubscribe(UserId),
+    Schedule(UserId),
 }
 
 impl PartialOrd for Reminder {
@@ -380,6 +385,14 @@ async fn list_counters(ctx: EventCtx<'_>) {
     ctx.tx.send(Event::Counters(ctx.user.id)).await.unwrap();
 }
 
+async fn schedule_subscribe(ctx: EventCtx<'_>) {
+    ctx.tx.send(Event::ScheduleSubscribe(ctx.user.id)).await.unwrap();
+}
+
+async fn schedule_unsubscribe(ctx: EventCtx<'_>) {
+    ctx.tx.send(Event::ScheduleUnsubscribe(ctx.user.id)).await.unwrap();
+}
+
 #[deny(dead_code)]
 enum CommandEnums {
     RemoveReminder,
@@ -388,7 +401,10 @@ enum CommandEnums {
     NewCounter,
     Counters,
     ActiveReminders,
-    RemoveCounter
+    RemoveCounter,
+    ScheduleSubscribe,
+    ScheduleUnsubscribe,
+    Schedule,
 }
 
 impl Commands<'_> {
@@ -401,7 +417,10 @@ impl Commands<'_> {
                 ("/remind", (CommandEnums::Remind, "Create reminder")),
                 ("/createcounter", (CommandEnums::NewCounter, "Create a new counter")),
                 ("/counters", (CommandEnums::Counters, "List counters")),
-                ("/removecounter", (CommandEnums::RemoveCounter, "Remove counter by name"))
+                ("/removecounter", (CommandEnums::RemoveCounter, "Remove counter by name")),
+                ("/schedulesubscribe", (CommandEnums::ScheduleSubscribe, "Subscribe for schedule updates")),
+                ("/scheduleunsubscribe", (CommandEnums::ScheduleUnsubscribe, "Unsubscribe for schedule updates")),
+                ("/schedule", (CommandEnums::Schedule, "Send current schedule")),
             ])
         })
     }
@@ -423,6 +442,9 @@ impl CommandEnums {
             Self::RemoveCounter  => ctx.tx.send(
                 Event::RemoveCounter(ctx.user.id, ctx.args.iter()
                                      .map(|x| x.to_string()).collect())).await.unwrap(),
+            Self::ScheduleSubscribe => schedule_subscribe(ctx).await,
+            Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
+            Self::Schedule => ctx.tx.send(Event::Schedule(ctx.user.id)).await.unwrap(),
         }
     }
 }
@@ -470,7 +492,9 @@ struct ReminderCtx<'a> {
     bot: Bot,
     reminders: BinaryHeap<Reminder>,
     rx: &'a mut Receiver<Event>,
-    db: Mutex<Connection>
+    db: Mutex<Connection>,
+    hasher: RandomState,
+    schedule_hash: u64,
 }
 
 impl<'a> ReminderCtx<'a> {
@@ -494,6 +518,8 @@ impl<'a> ReminderCtx<'a> {
             rx,
             db: db.into(),
             reminders,
+            schedule_hash: 0,
+            hasher: RandomState::new(),
         })
     }
 
@@ -534,8 +560,66 @@ impl<'a> ReminderCtx<'a> {
     }
 }
 
+async fn checkout_schedule(ctx: &ReminderCtx<'_>) -> Option<(Vec<Vec<String>>, u64)> {
+    let sched = fetch_schedule().await.ok()?;
+    let hash = ctx.hasher.hash_one(&sched);
+    if hash == ctx.schedule_hash {
+        None
+    } else {
+        Some((sched, hash))
+    }
+}
+
+fn format_schedule(sched: &Vec<Vec<String>>) -> String {
+    let mut cord = (-1, -1);
+    for (r, row) in sched.iter().enumerate().rev() {
+        for (c, col) in row.iter().enumerate() {
+            if let Some(_) = col.find("11А") {
+                cord = (c as i64, r as i64);
+                break;
+            }
+        }
+    }
+
+    match cord {
+        (-1, -1) => "11А not found".to_string(),
+        _  => {
+            let col = cord.0 as usize;
+            let get_col = |col: usize| sched.iter().skip(cord.1 as usize)
+                .filter_map(|row| row.iter().enumerate().filter(|(i, _)| *i == col)
+                     .map(|(_, c)| c).next())
+                .collect::<Vec<_>>();
+
+            get_col(0).iter()
+                .zip(get_col(col))
+                .skip(1)
+                .take_while(|(n, subj)| !n.is_empty() && !subj.is_empty())
+                .filter_map(|(n, subj)| Some(format!("{}: {subj}", n.parse::<u32>().ok()?)))
+                .collect::<Vec<_>>()[..].join("\n")
+        }
+    }
+}
+
+async fn remind_subscribers(sched: Vec<Vec<String>>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+    let users = ctx.db.lock().await
+        .prepare("SELECT user FROM Subscribers")?
+        .query_map([], |row| row.get::<usize, u64>(0))?
+        .filter_map(|x| x.ok())
+        .collect::<Vec<_>>();
+    for user in users {
+        ctx.send_message(UserId(user), &format_schedule(&sched)).await?;
+    }
+    Ok(())
+}
+
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
     tokio::select! {
+        _ = sleep(Duration::from_secs(10*60)) => {
+            if let Some((new, hash)) = checkout_schedule(ctx).await {
+                remind_subscribers(new, &ctx).await?;
+                ctx.schedule_hash = hash;
+            }
+        },
         _ = sleep_for_reminder(&ctx.reminders) => {
             if let Some(mut reminder) = ctx.reminders.pop() {
                 reminder.remind(ctx).await;
@@ -618,8 +702,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         ctx.db.lock().await
                         .prepare("SELECT name, count, description from Counters WHERE user = ?1")?
                         .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                        .filter(|x| x.is_ok())
-                        .map(|x: Result<(String, u64, Option<String>), _>| x.unwrap())
+                        .filter_map(|x: Result<(String, u64, Option<String>), _>| x.ok())
                     {
                         let description = match &description {
                             None => "_\\*no description\\*_",
@@ -636,8 +719,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         in ctx.db.lock().await
                         .prepare("SELECT message, firetime, period FROM ActiveReminders WHERE user = ?1")?
                         .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                        .filter(|x| x.is_ok())
-                        .map(|x: Result<(Option<String>, i64, Option<u64>), _>| x.unwrap())
+                        .filter_map(|x: Result<(Option<String>, i64, Option<u64>), _>| x.ok())
                     {
                         let message = match &message {
                             None => "_\\*no message\\*_",
@@ -664,11 +746,52 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 Event::Dismiss(user, message_id) => {
                     ctx.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
                                                 params![message_id.0, user.0])?;
+                },
+                Event::ScheduleSubscribe(user) => {
+                    let msg = match ctx.db.lock().await
+                        .query_row("INSERT OR IGNORE INTO Subscribers VALUES (?1) RETURNING user",
+                                   params![user.0], |row| row.get::<usize, u64>(0)) {
+                            Ok(_) => "Subscribed",
+                            Err(_) => "Already subscribed",
+                        };
+                     ctx.send_message(user, msg).await?;
+                },
+                Event::ScheduleUnsubscribe(user) => {
+                    let msg = match ctx.db.lock().await
+                        .query_row("DELETE FROM Subscribers WHERE user = ?1 RETURNING user",
+                                   params![user.0], |row| row.get::<usize, u64>(0)) {
+                            Ok(_) => "Unsubscribed",
+                            Err(_) => "Not subscribed",
+                        };
+                     ctx.send_message(user, msg).await?;
+                },
+                Event::Schedule(user) => {
+                    ctx.send_message(user, &format_schedule(&fetch_schedule().await?)).await?;
                 }
             }
         }
     }
     Ok(())
+}
+
+async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
+    let content = reqwest::get("https://docs.google.com/spreadsheets/d/171mznnHQQcnYOxlzmxjoQAstAAvn0438d6j3fbspgGY/edit")
+        .await?
+        .text()
+        .await?;
+    let page = Html::parse_document(&content);
+    Ok(page.select(&Selector::parse("table").unwrap())
+       .next().ok_or("No element table")?
+       .select(&Selector::parse("tr").unwrap())
+       .map(|row| row.select(&Selector::parse("td").unwrap())
+            .map(|col| col.text().map(|x| x.to_string())
+                 .collect::<Vec<_>>()[..].join(""))
+            .collect())
+       .filter_map(|row: Vec<_>| {
+           match row.iter().filter(|col| col.len() > 0).count() {
+               0 => None,
+               _ => Some(row)
+           }}).collect())
 }
 
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
@@ -710,6 +833,9 @@ name TEXT NOT NULL,
 count INTEGER NOT NULL DEFAULT 0,
 description TEXT DEFAULT NULL,
 PRIMARY KEY (user, name)
+)", ())?;
+    c.execute("CREATE TABLE IF NOT EXISTS Subscribers (
+user INTEGER NOT NULL PRIMARY KEY
 )", ())?;
     Ok(c)
 }
