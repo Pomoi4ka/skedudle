@@ -574,7 +574,7 @@ impl<'a> ReminderCtx<'a> {
 
 async fn checkout_schedule(ctx: &ReminderCtx<'_>) -> Option<(Vec<Vec<String>>, u64)> {
     let sched = fetch_schedule().await.ok()?;
-    let hash = ctx.hasher.hash_one(&sched);
+    let hash = ctx.hasher.hash_one(format_schedule(&sched));
     if hash == ctx.schedule_hash {
         None
     } else {
@@ -814,9 +814,7 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
             let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
             let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
             if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
-                if rowspan > 1 {
-                    (y..rowspan+y).for_each(|y| { spans.insert((y, x), (colspan, text.clone())); });
-                }
+                (y..rowspan+y).for_each(|y| { spans.insert((y, x), (colspan, text.clone())); });
             }
 
             let pair = &(colspan, text);
