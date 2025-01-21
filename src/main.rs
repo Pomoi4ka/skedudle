@@ -583,15 +583,11 @@ async fn checkout_schedule(ctx: &ReminderCtx<'_>) -> Option<(Vec<Vec<String>>, u
 }
 
 fn format_schedule(sched: &Vec<Vec<String>>) -> String {
-    let mut cord = (-1, -1);
-    for (r, row) in sched.iter().enumerate().rev() {
-        for (c, col) in row.iter().enumerate() {
-            if let Some(_) = col.find("11А") {
-                cord = (c as i64, r as i64);
-                break;
-            }
-        }
-    }
+    let cord = sched.iter().enumerate().rev()
+        .filter_map(|(y, row)| Some((row.iter().enumerate()
+             .filter_map(|(x, col)| col.find("11А").map(|_| x))
+             .next()? as i32, y as i32)))
+        .next().unwrap_or((-1, -1));
 
     match cord {
         (-1, -1) => "11А not found".to_string(),
