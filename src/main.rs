@@ -817,9 +817,8 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
                 (y..rowspan+y).for_each(|y| { spans.insert((y, x), (colspan, text.clone())); });
             }
 
-            let pair = &(colspan, text);
-            let (colspan, text) = spans.get(&(y, x)).unwrap_or(pair);
-            (0..*colspan).for_each(|_| cols.push(text.clone()));
+            let (colspan, text) = spans.remove(&(y, x)).unwrap_or((colspan, text));
+            (0..colspan).for_each(|_| cols.push(text.clone()));
         }
         if cols.iter().any(|col| !col.is_empty()) {
             table.push(cols);
