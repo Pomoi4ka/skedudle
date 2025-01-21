@@ -602,12 +602,17 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> String {
                      .map(|(_, c)| c).next())
                 .collect::<Vec<_>>();
 
-            get_col(0).iter()
-                .zip(get_col(col))
-                .skip(1)
-                .take_while(|(n, subj)| !n.is_empty() && !subj.is_empty())
-                .filter_map(|(n, subj)| Some(format!("{}: {subj}", n.parse::<u32>().ok()?)))
-                .collect::<Vec<_>>()[..].join("\n")
+            let mut last_empty_count = 0;
+            let mut rows = vec![];
+            for (n, subj) in get_col(0).iter().zip(get_col(col)).skip(1) {
+                if n.is_empty() { break; }
+                match subj.as_str() {
+                    "" => last_empty_count += 1,
+                    _ => last_empty_count = 0,
+                }
+                rows.push(format!("{n}: {subj}"))
+            }
+            rows[0..rows.len()-last_empty_count].join("\n")
         }
     }
 }
@@ -803,18 +808,31 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
         .text()
         .await?;
     let page = Html::parse_document(&content);
-    Ok(page.select(&Selector::parse("table").unwrap())
-       .next().ok_or("No element table")?
-       .select(&Selector::parse("tr").unwrap())
-       .map(|row| row.select(&Selector::parse("td").unwrap())
-            .map(|col| col.text().map(|x| x.to_string())
-                 .collect::<Vec<_>>()[..].join(""))
-            .collect())
-       .filter_map(|row: Vec<_>| {
-           match row.iter().filter(|col| col.len() > 0).count() {
-               0 => None,
-               _ => Some(row)
-           }}).collect())
+    let table_elem = page.select(&Selector::parse("table").unwrap())
+        .next().ok_or("No element table")?;
+    let mut table = vec![];
+    let mut spans = HashMap::new();
+    for (y, row) in table_elem.select(&Selector::parse("tr").unwrap()).enumerate() {
+        let mut cols = vec![];
+        for (x, col) in row.select(&Selector::parse("td").unwrap()).enumerate() {
+            let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
+            let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
+            if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
+                if rowspan > 1 {
+                    (y..rowspan+y).for_each(|y| { spans.insert((y, x), (colspan, text.clone())); });
+                }
+            }
+
+            let pair = &(colspan, text);
+            let (colspan, text) = spans.get(&(y, x)).unwrap_or(pair);
+            (0..*colspan).for_each(|_| cols.push(text.clone()));
+        }
+        if cols.iter().any(|col| !col.is_empty()) {
+            table.push(cols);
+        }
+    }
+
+    Ok(table)
 }
 
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
