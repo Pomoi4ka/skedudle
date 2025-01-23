@@ -1,5 +1,5 @@
 use teloxide::{prelude::*, types::{
-    User, BotCommand, InlineKeyboardButton,
+    Chat, BotCommand, InlineKeyboardButton,
     InlineKeyboardMarkup, ParseMode, MessageId
 }};
 use std::collections::{BinaryHeap, HashMap};
@@ -157,7 +157,7 @@ fn instant_to_timestamp(i: Instant) -> i64 {
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Reminder {
     id: u64,
-    user: UserId,
+    chat: ChatId,
     message: String,
     firetime: Instant,
     period: Option<Duration>,
@@ -165,7 +165,7 @@ struct Reminder {
 
 impl Reminder {
     fn new(
-        user: UserId,
+        chat: ChatId,
         message: String,
         firetime: Instant,
         period: Option<Duration>
@@ -173,7 +173,7 @@ impl Reminder {
     {
         Self {
             id: 0,
-            user,
+            chat,
             message,
             firetime,
             period
@@ -194,7 +194,7 @@ impl Reminder {
             "" => "_\\*no message\\*_",
             _ => &self.message
         };
-        let message = ctx.bot.send_message(self.user, escape_service(message))
+        let message = ctx.bot.send_message(self.chat, escape_service(message))
             .parse_mode(ParseMode::MarkdownV2)
             .reply_markup(dismiss_button).await;
         let _ = if let Some(period) = self.period {
@@ -213,7 +213,7 @@ impl Reminder {
             Ok(message) => {
                 let _ = ctx.db.lock().await
                     .execute("INSERT INTO ActiveReminders VALUES (?1, ?2, ?3, ?4, ?5)",
-                             params![message.id.0, self.user.0, instant_to_timestamp(self.firetime),
+                             params![message.id.0, self.chat.0, instant_to_timestamp(self.firetime),
                                      self.period.map(|x| x.as_secs()),
                                      match self.message.as_str() {
                                          "" => None,
@@ -234,19 +234,19 @@ struct Counter {
 
 #[deny(dead_code)]
 enum Event {
-    Counters(UserId),
-    CreateCounter(UserId, Counter),
-    RemoveCounter(UserId, Vec<String>),
-    RemoveReminder(UserId, Vec<u32>),
+    Counters(ChatId),
+    CreateCounter(ChatId, Counter),
+    RemoveCounter(ChatId, Vec<String>),
+    RemoveReminder(ChatId, Vec<u32>),
     Remind(Reminder),
-    Reminders(UserId),
-    ActiveReminders(UserId),
-    Inc(UserId, String),
-    Dismiss(UserId, MessageId),
-    DismissAll(UserId),
-    ScheduleSubscribe(UserId),
-    ScheduleUnsubscribe(UserId),
-    Schedule(UserId),
+    Reminders(ChatId),
+    ActiveReminders(ChatId),
+    Inc(ChatId, String),
+    Dismiss(ChatId, MessageId),
+    DismissAll(ChatId),
+    ScheduleSubscribe(ChatId),
+    ScheduleUnsubscribe(ChatId),
+    Schedule(ChatId),
 }
 
 impl PartialOrd for Reminder {
@@ -263,14 +263,14 @@ impl Ord for Reminder {
 
 struct EventCtx<'a> {
     bot: &'a Bot,
-    user: &'a User,
+    chat: &'a Chat,
     tx: &'a Sender<Event>,
     args: &'a Vec<&'a str>
 }
 
 impl<'a> EventCtx<'a> {
     async fn send_message(&self, message: String) {
-        let _ = self.bot.send_message(self.user.id, message).await;
+        let _ = self.bot.send_message(self.chat.id, message).await;
     }
 }
 
@@ -311,7 +311,7 @@ async fn add_reminder_dur(ctx: EventCtx<'_>, dur: Duration, period: Option<&str>
         None
     };
     ctx.tx.send(Event::Remind(Reminder::new(
-        ctx.user.id,
+        ctx.chat.id,
         ctx.args[2 + 2*(period_dur.is_some() as usize)..].join(" "),
         Instant::now() + dur,
         period_dur
@@ -353,7 +353,7 @@ async fn new_counter(ctx: EventCtx<'_>) {
         [name, ..] =>
             ctx.tx.send(
                 Event::CreateCounter(
-                    ctx.user.id,
+                    ctx.chat.id,
                     Counter {
                         name: name.to_string(),
                         description: ctx.args[1..].join(" "),
@@ -375,7 +375,7 @@ async fn remove_reminder(ctx: EventCtx<'_>) {
                 .collect::<Result<Vec<u32>, _>>();
             match ids {
                 Err(_) => ctx.send_message("❌ Some id is in incorrect form".to_string()).await,
-                Ok(ids) => ctx.tx.send(Event::RemoveReminder(ctx.user.id, ids)).await.unwrap(),
+                Ok(ids) => ctx.tx.send(Event::RemoveReminder(ctx.chat.id, ids)).await.unwrap(),
             }
         },
         [] => ctx.send_message("⚠ Expected ids of the reminders".to_string()).await,
@@ -383,15 +383,15 @@ async fn remove_reminder(ctx: EventCtx<'_>) {
 }
 
 async fn list_counters(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::Counters(ctx.user.id)).await.unwrap();
+    ctx.tx.send(Event::Counters(ctx.chat.id)).await.unwrap();
 }
 
 async fn schedule_subscribe(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::ScheduleSubscribe(ctx.user.id)).await.unwrap();
+    ctx.tx.send(Event::ScheduleSubscribe(ctx.chat.id)).await.unwrap();
 }
 
 async fn schedule_unsubscribe(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::ScheduleUnsubscribe(ctx.user.id)).await.unwrap();
+    ctx.tx.send(Event::ScheduleUnsubscribe(ctx.chat.id)).await.unwrap();
 }
 
 #[deny(dead_code)]
@@ -437,18 +437,18 @@ impl CommandEnums {
     async fn run(&self, ctx: EventCtx<'_>) {
         match self {
             Self::RemoveReminder      => remove_reminder(ctx).await,
-            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.user.id)).await.unwrap(),
+            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
             Self::Remind              => remind(ctx).await,
             Self::NewCounter          => new_counter(ctx).await,
             Self::Counters            => list_counters(ctx).await,
-            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.user.id)).await.unwrap(),
+            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.chat.id)).await.unwrap(),
             Self::RemoveCounter       => ctx.tx.send(
-                Event::RemoveCounter(ctx.user.id, ctx.args.iter()
+                Event::RemoveCounter(ctx.chat.id, ctx.args.iter()
                                      .map(|x| x.to_string()).collect())).await.unwrap(),
             Self::ScheduleSubscribe   => schedule_subscribe(ctx).await,
             Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
-            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.user.id)).await.unwrap(),
-            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.user.id)).await.unwrap(),
+            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await.unwrap(),
+            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await.unwrap(),
         }
     }
 }
@@ -457,14 +457,14 @@ struct Commands<'a> {
     commands: HashMap<&'a str, (CommandEnums, &'a str)>,
 }
 
-async fn text_message(bot: Bot, user: User, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
+async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
     let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
     let command = iter.next().ok_or("Empty command")?;
     let args: Vec<_> = iter.collect();
 
     let command_ctx = EventCtx {
         bot: &bot,
-        user: &user,
+        chat: &chat,
         tx: &tx,
         args: &args
     };
@@ -476,7 +476,7 @@ async fn text_message(bot: Bot, user: User, commands: Arc<Commands<'_>>, tx: Sen
                 command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
             }
         },
-        Some('!') => tx.send(Event::Inc(user.id, command[1..].to_string())).await.unwrap(),
+        Some('!') => tx.send(Event::Inc(chat.id, command[1..].to_string())).await.unwrap(),
         Some(unknown) => command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await,
         None => panic!("Should never happen"),
     }
@@ -508,10 +508,10 @@ impl<'a> ReminderCtx<'a> {
                 db.prepare("SELECT * FROM Reminders")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
                     .map(|x| x.unwrap())
-                    .map(|(id, user, firetime, period, message):
-                         (u64, u64, i64, Option<u64>, Option<String>) | Reminder {
+                    .map(|(id, chat, firetime, period, message):
+                         (u64, i64, i64, Option<u64>, Option<String>) | Reminder {
                              id,
-                             user: UserId(user),
+                             chat: ChatId(chat),
                              firetime: timestamp_to_instant(firetime),
                              period: period.map(Duration::from_secs),
                              message: message.unwrap_or("".to_string())
@@ -527,19 +527,19 @@ impl<'a> ReminderCtx<'a> {
         })
     }
 
-    async fn dismiss_message(&self, user_id: UserId, message_id: MessageId) -> Result<(), Error> {
-        self.bot.edit_message_text(user_id, message_id, "_\\*Dismissed\\*_")
+    async fn dismiss_message(&self, chat_id: ChatId, message_id: MessageId) -> Result<(), Error> {
+        self.bot.edit_message_text(chat_id, message_id, "_\\*Dismissed\\*_")
             .parse_mode(ParseMode::MarkdownV2).await?;
-        self.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND user = ?2",
-                                    params![message_id.0, user_id.0])?;
+        self.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND chat = ?2",
+                                    params![message_id.0, chat_id.0])?;
         Ok(())
     }
 
-    async fn register_new_counter(&self, user: UserId, counter: Counter) -> Result<(), Error> {
+    async fn register_new_counter(&self, chat: ChatId, counter: Counter) -> Result<(), Error> {
         self.db.lock().await
-            .execute("INSERT INTO Counters (user, name, description) VALUES (?1, ?2, ?3)",
+            .execute("INSERT INTO Counters (chat, name, description) VALUES (?1, ?2, ?3)",
                      params![
-                         user.0,
+                         chat.0,
                          counter.name.clone(),
                          match counter.description.as_str() {
                              "" => None,
@@ -549,24 +549,24 @@ impl<'a> ReminderCtx<'a> {
         Ok(())
     }
 
-    async fn delete_counter(&self, user: UserId, name: &str) -> Result<(), Error> {
+    async fn delete_counter(&self, chat: ChatId, name: &str) -> Result<(), Error> {
         self.db.lock().await
-            .query_row("DELETE FROM Counters WHERE user = ?1 AND name = ?2 RETURNING count",
-                       params![user.0, name], |row| row.get::<usize, u64>(0))?;
+            .query_row("DELETE FROM Counters WHERE chat = ?1 AND name = ?2 RETURNING count",
+                       params![chat.0, name], |row| row.get::<usize, u64>(0))?;
         Ok(())
     }
 
-    async fn send_message(&self, id: UserId, message: &str) -> Result<Message, Error> {
+    async fn send_message(&self, id: ChatId, message: &str) -> Result<Message, Error> {
         Ok(self.bot.send_message(id, message).await?)
     }
 
-    async fn increment_counter(&self, user: UserId, name: &str) -> Result<u64, Error> {
+    async fn increment_counter(&self, chat: ChatId, name: &str) -> Result<u64, Error> {
         Ok(self.db.lock().await
-            .query_row("UPDATE Counters SET count = count + 1 WHERE user = ?1 AND name = ?2 RETURNING count",
-                       params![user.0, name], |row| row.get(0))?)
+            .query_row("UPDATE Counters SET count = count + 1 WHERE chat = ?1 AND name = ?2 RETURNING count",
+                       params![chat.0, name], |row| row.get(0))?)
     }
 
-    async fn send_message_markdown(&self, id: UserId, message: &str) -> Result<Message, Error>
+    async fn send_message_markdown(&self, id: ChatId, message: &str) -> Result<Message, Error>
     {
         Ok(self.bot.send_message(id, escape_service(message)).parse_mode(ParseMode::MarkdownV2).await?)
     }
@@ -618,13 +618,13 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> String {
 }
 
 async fn remind_subscribers(sched: Vec<Vec<String>>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
-    let users = ctx.db.lock().await
-        .prepare("SELECT user FROM Subscribers")?
-        .query_map([], |row| row.get::<usize, u64>(0))?
+    let chats = ctx.db.lock().await
+        .prepare("SELECT chat FROM Subscribers")?
+        .query_map([], |row| row.get::<usize, i64>(0))?
         .filter_map(|x| x.ok())
         .collect::<Vec<_>>();
-    for user in users {
-        ctx.send_message(UserId(user), &format_schedule(&sched)).await?;
+    for chat in chats {
+        ctx.send_message(ChatId(chat), &format_schedule(&sched)).await?;
     }
     Ok(())
 }
@@ -644,15 +644,15 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
         },
         Some(resp) = ctx.rx.recv() => {
             match resp {
-                Event::RemoveReminder(user, mut rems) => {
+                Event::RemoveReminder(chat, mut rems) => {
                     rems.sort();
                     rems.reverse();
                     let mut orems = ctx.reminders
                         .iter()
-                        .filter(|x| x.user == user)
+                        .filter(|x| x.chat == chat)
                         .map(|x| x.clone())
                         .collect::<Vec<_>>();
-                    ctx.reminders.retain(|x| x.user != user);
+                    ctx.reminders.retain(|x| x.chat != chat);
                     let mut failed: Vec<usize> = vec![];
                     for x in rems {
                         let x = x as usize;
@@ -666,18 +666,18 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         }
                     }
                     ctx.reminders.append(&mut BinaryHeap::from(orems));
-                    ctx.send_message(user, &match failed[..] {
+                    ctx.send_message(chat, &match failed[..] {
                         [] => "✅ Removed reminders".to_string(),
                         _ => format!("⚠ Invalid indecies: {}", failed.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")),
                     }).await?;
                 },
-                Event::Reminders(user) => {
+                Event::Reminders(chat) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Reminders:\n");
                     for (i, Reminder {message, period, firetime, ..})
                     in ctx.reminders
                         .iter()
-                        .filter(|x| x.user == user)
+                        .filter(|x| x.chat == chat)
                         .enumerate()
                     {
                         answer.push_str(&format!("  🕒 {i}: {message} fires at {}", Fmt(*firetime)));
@@ -686,25 +686,25 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         }
                         answer.push_str("\n");
                     }
-                    ctx.send_message(user, &answer).await?;
+                    ctx.send_message(chat, &answer).await?;
                 },
-                Event::Inc(user, name) => {
-                    ctx.send_message(user, &match ctx.increment_counter(user, &name).await {
+                Event::Inc(chat, name) => {
+                    ctx.send_message(chat, &match ctx.increment_counter(chat, &name).await {
                         Ok(count) => format!("{}", count),
                         Err(_) => format!("❌ No such counter {name}"),
                     }).await?;
                 },
-                Event::CreateCounter(userid, counter) => {
-                    match ctx.register_new_counter(userid, counter).await {
-                        Ok(_) => ctx.send_message(userid, "✅ Counter added."),
-                        Err(_) => ctx.send_message(userid, "❌ Such counter already exists."),
+                Event::CreateCounter(chatid, counter) => {
+                    match ctx.register_new_counter(chatid, counter).await {
+                        Ok(_) => ctx.send_message(chatid, "✅ Counter added."),
+                        Err(_) => ctx.send_message(chatid, "❌ Such counter already exists."),
                     }.await?;
                 },
                 Event::Remind(mut reminder) => {
-                    ctx.send_message(reminder.user, "✅ Reminder added.").await?;
+                    ctx.send_message(reminder.chat, "✅ Reminder added.").await?;
                     ctx.db.lock().await
-                        .query_row("INSERT INTO Reminders (user, firetime, period, message) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-                                   params![reminder.user.0, instant_to_timestamp(reminder.firetime),
+                        .query_row("INSERT INTO Reminders (chat, firetime, period, message) VALUES (?1, ?2, ?3, ?4) RETURNING id",
+                                   params![reminder.chat.0, instant_to_timestamp(reminder.firetime),
                                            reminder.period.map(|x| x.as_secs()),
                                            match reminder.message.as_str() {
                                                "" => None,
@@ -712,13 +712,13 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                                            }], |row| row.get(0)).map(|x: u64| reminder.id = x)?;
                     ctx.reminders.push(reminder);
                 },
-                Event::Counters(user) => {
+                Event::Counters(chat) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Counters:\n");
                     for (name, count, description) in
                         ctx.db.lock().await
-                        .prepare("SELECT name, count, description from Counters WHERE user = ?1")?
-                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                        .prepare("SELECT name, count, description from Counters WHERE chat = ?1")?
+                        .query_map(params![chat.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .filter_map(|x: Result<(String, u64, Option<String>), _>| x.ok())
                     {
                         let description = match &description {
@@ -727,15 +727,15 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         };
                         answer.push_str(&format!("  {name}: [{count}] {description}\n"));
                     }
-                    ctx.send_message_markdown(user, &answer).await?;
+                    ctx.send_message_markdown(chat, &answer).await?;
                 },
-                Event::ActiveReminders(user) => {
+                Event::ActiveReminders(chat) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Active reminders:\n");
                     for (message, firetime, period)
                         in ctx.db.lock().await
-                        .prepare("SELECT message, firetime, period FROM ActiveReminders WHERE user = ?1")?
-                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                        .prepare("SELECT message, firetime, period FROM ActiveReminders WHERE chat = ?1")?
+                        .query_map(params![chat.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .filter_map(|x: Result<(Option<String>, i64, Option<u64>), _>| x.ok())
                     {
                         let message = match &message {
@@ -746,55 +746,55 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                             .unwrap().map_or("".into(), |x| format!(" every {x}"));
                         answer.push_str(&format!("  fires at {}{}: {message}\n", timestamp_to_string(firetime), period));
                     }
-                    ctx.send_message_markdown(user, &answer).await?;
+                    ctx.send_message_markdown(chat, &answer).await?;
                 },
-                Event::RemoveCounter(user, names) => {
+                Event::RemoveCounter(chat, names) => {
                     let mut failed = vec![];
                     for name in names {
-                        if ctx.delete_counter(user, &name).await.is_err() {
+                        if ctx.delete_counter(chat, &name).await.is_err() {
                             failed.push(name);
                         }
                     }
-                    ctx.send_message(user, &match failed[..] {
+                    ctx.send_message(chat, &match failed[..] {
                         [] => "✅ Counters removed.".to_string(),
                         [..] => format!("❌ Counters `{}` weren't found.", failed.join(", ")),
                     }).await?;
                 },
-                Event::Dismiss(user, message_id) => {
-                    ctx.dismiss_message(user, message_id).await?;
+                Event::Dismiss(chat, message_id) => {
+                    ctx.dismiss_message(chat, message_id).await?;
                 },
-                Event::ScheduleSubscribe(user) => {
+                Event::ScheduleSubscribe(chat) => {
                     let msg = match ctx.db.lock().await
-                        .query_row("INSERT OR IGNORE INTO Subscribers VALUES (?1) RETURNING user",
-                                   params![user.0], |row| row.get::<usize, u64>(0)) {
+                        .query_row("INSERT OR IGNORE INTO Subscribers VALUES (?1) RETURNING chat",
+                                   params![chat.0], |row| row.get::<usize, u64>(0)) {
                             Ok(_) => "Subscribed",
                             Err(_) => "Already subscribed",
                         };
-                     ctx.send_message(user, msg).await?;
+                     ctx.send_message(chat, msg).await?;
                 },
-                Event::ScheduleUnsubscribe(user) => {
+                Event::ScheduleUnsubscribe(chat) => {
                     let msg = match ctx.db.lock().await
-                        .query_row("DELETE FROM Subscribers WHERE user = ?1 RETURNING user",
-                                   params![user.0], |row| row.get::<usize, u64>(0)) {
+                        .query_row("DELETE FROM Subscribers WHERE chat = ?1 RETURNING chat",
+                                   params![chat.0], |row| row.get::<usize, u64>(0)) {
                             Ok(_) => "Unsubscribed",
                             Err(_) => "Not subscribed",
                         };
-                     ctx.send_message(user, msg).await?;
+                     ctx.send_message(chat, msg).await?;
                 },
-                Event::Schedule(user) => {
-                    ctx.send_message(user, &format_schedule(&fetch_schedule().await?)).await?;
+                Event::Schedule(chat) => {
+                    ctx.send_message(chat, &format_schedule(&fetch_schedule().await?)).await?;
                 },
-                Event::DismissAll(user) => {
-                    let active: Vec<(u64, i32)> = ctx.db.lock().await
-                        .prepare("SELECT user, message_id FROM ActiveReminders WHERE user = ?1")?
-                        .query_map(params![user.0], |row| Ok((row.get(0)?, row.get(1)?)))?
+                Event::DismissAll(chat) => {
+                    let active: Vec<(i64, i32)> = ctx.db.lock().await
+                        .prepare("SELECT chat, message_id FROM ActiveReminders WHERE chat = ?1")?
+                        .query_map(params![chat.0], |row| Ok((row.get(0)?, row.get(1)?)))?
                         .filter_map(|x| x.ok())
                         .collect();
-                    for &(user, message) in &active {
-                        ctx.dismiss_message(UserId(user), MessageId(message)).await?;
+                    for &(chat, message) in &active {
+                        ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
                     }
                     let msg = format!("{} active reminders dismissed", active.len());
-                    ctx.send_message(user, &msg).await?;
+                    ctx.send_message(chat, &msg).await?;
             },
             }
         }
@@ -843,7 +843,7 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
         }
 
         if let Some(message) = q.message {
-            tx.send(Event::Dismiss(q.from.id, message.id())).await.unwrap();
+            tx.send(Event::Dismiss(message.chat().id, message.id())).await.unwrap();
         }
     }
     Ok(())
@@ -853,28 +853,28 @@ fn init_db(p: &str) -> Result<Connection, Box<dyn std::error::Error>> {
     let c = Connection::open(p)?;
     c.execute("CREATE TABLE IF NOT EXISTS Reminders (
 id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
-user INTEGER NOT NULL,
+chat INTEGER NOT NULL,
 firetime INTEGER NOT NULL,
 period INTEGER,
 message TEXT
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS ActiveReminders (
 message_id INTEGER NOT NULL,
-user INTEGER NOT NULL,
+chat INTEGER NOT NULL,
 firetime INTEGER NOT NULL,
 period INTEGER,
 message TEXT,
-PRIMARY KEY (message_id, user)
+PRIMARY KEY (message_id, chat)
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS Counters (
-user INTEGER NOT NULL,
+chat INTEGER NOT NULL,
 name TEXT NOT NULL,
 count INTEGER NOT NULL DEFAULT 0,
 description TEXT DEFAULT NULL,
-PRIMARY KEY (user, name)
+PRIMARY KEY (chat, name)
 )", ())?;
     c.execute("CREATE TABLE IF NOT EXISTS Subscribers (
-user INTEGER NOT NULL PRIMARY KEY
+chat INTEGER NOT NULL PRIMARY KEY
 )", ())?;
     Ok(c)
 }
