@@ -477,7 +477,11 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
             }
         },
         Some('!') => tx.send(Event::Inc(chat.id, command[1..].to_string())).await.unwrap(),
-        Some(unknown) => command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await,
+        Some(unknown) => {
+            if chat.is_private() {
+                command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await;
+            }
+        },
         None => panic!("Should never happen"),
     }
 
