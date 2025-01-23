@@ -880,7 +880,7 @@ async fn main() {
     let schema = dptree::entry()
         .branch(Update::filter_callback_query().endpoint(callback))
         .branch(Update::filter_message()
-                .filter_map(|update: Update| update.from().cloned())
+                .filter_map(|update: Update| update.chat().cloned())
                 .branch(Message::filter_text().endpoint(text_message)));
 
     let db = init_db("reminder.db").unwrap();

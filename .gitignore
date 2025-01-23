@@ -1,4 +1,4 @@
-reminder.db
+*.db
 Cargo.lock
 env.sh
 target/
