@@ -2,7 +2,7 @@ use teloxide::{prelude::*, types::{
     Chat, BotCommand, InlineKeyboardButton,
     InlineKeyboardMarkup, ParseMode, MessageId
 }};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, BTreeSet};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use regex::Regex;
@@ -13,7 +13,6 @@ use std::fmt::Display;
 use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
 use scraper::{Html, Selector};
-use std::hash::{RandomState, BuildHasher};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -501,8 +500,7 @@ struct ReminderCtx<'a> {
     reminders: BinaryHeap<Reminder>,
     rx: &'a mut Receiver<Event>,
     db: Mutex<Connection>,
-    hasher: RandomState,
-    schedule_hash: u64,
+    schedule: BTreeSet<String>,
 }
 
 impl<'a> ReminderCtx<'a> {
@@ -526,8 +524,7 @@ impl<'a> ReminderCtx<'a> {
             rx,
             db: db.into(),
             reminders,
-            schedule_hash: 0,
-            hasher: RandomState::new(),
+            schedule: BTreeSet::new(),
         })
     }
 
@@ -576,30 +573,24 @@ impl<'a> ReminderCtx<'a> {
     }
 }
 
-async fn checkout_schedule(ctx: &ReminderCtx<'_>) -> Option<(Vec<Vec<String>>, u64)> {
-    let sched = fetch_schedule().await.ok()?;
-    let hash = ctx.hasher.hash_one(format_schedule(&sched));
-    if hash == ctx.schedule_hash {
-        None
-    } else {
-        Some((sched, hash))
-    }
+async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
+    let sched = format_schedule(&fetch_schedule().await.ok()?);
+    let mut diff: Vec<_> = sched.difference(&ctx.schedule).map(|x| x.clone()).collect();
+    ctx.schedule = sched;
+    diff.reverse();
+    Some(diff)
 }
 
-fn format_schedule(sched: &Vec<Vec<String>>) -> String {
-    let cord = sched.iter().enumerate().rev()
+fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<String> {
+    sched.iter().enumerate()
         .filter_map(|(y, row)| Some((row.iter().enumerate()
              .filter_map(|(x, col)| col.find("11А").map(|_| x))
              .next()? as i32, y as i32)))
-        .next().unwrap_or((-1, -1));
-
-    match cord {
-        (-1, -1) => "11А not found".to_string(),
-        _  => {
-            let col = cord.0 as usize;
-            let get_col = |col: usize| sched.iter().skip(cord.1 as usize)
+        .map(|(x, y)| {
+            let col = x as usize;
+            let get_col = |col: usize| sched.iter().skip(y as usize)
                 .filter_map(|row| row.iter().enumerate().filter(|(i, _)| *i == col)
-                     .map(|(_, c)| c).next())
+                            .map(|(_, c)| c).next())
                 .collect::<Vec<_>>();
 
             let mut last_empty_count = 0;
@@ -613,18 +604,19 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> String {
                 rows.push(format!("{n}: {subj}"))
             }
             rows[0..rows.len()-last_empty_count].join("\n")
-        }
-    }
+        }).collect()
 }
 
-async fn remind_subscribers(sched: Vec<Vec<String>>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
     let chats = ctx.db.lock().await
         .prepare("SELECT chat FROM Subscribers")?
         .query_map([], |row| row.get::<usize, i64>(0))?
         .filter_map(|x| x.ok())
         .collect::<Vec<_>>();
     for chat in chats {
-        ctx.send_message(ChatId(chat), &format_schedule(&sched)).await?;
+        for s in sched.iter().rev() {
+            ctx.send_message(ChatId(chat), &s).await?;
+        }
     }
     Ok(())
 }
@@ -632,9 +624,8 @@ async fn remind_subscribers(sched: Vec<Vec<String>>, ctx: &ReminderCtx<'_>) -> R
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
     tokio::select! {
         _ = sleep(Duration::from_secs(10*60)) => {
-            if let Some((new, hash)) = checkout_schedule(ctx).await {
-                remind_subscribers(new, &ctx).await?;
-                ctx.schedule_hash = hash;
+            if let Some(sched) = checkout_schedule(ctx).await {
+                remind_subscribers(&sched, &ctx).await?;
             }
         },
         _ = sleep_for_reminder(&ctx.reminders) => {
@@ -782,7 +773,9 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                      ctx.send_message(chat, msg).await?;
                 },
                 Event::Schedule(chat) => {
-                    ctx.send_message(chat, &format_schedule(&fetch_schedule().await?)).await?;
+                    for s in format_schedule(&fetch_schedule().await?).iter().rev() {
+                        ctx.send_message(chat, &s).await?;
+                    }
                 },
                 Event::DismissAll(chat) => {
                     let active: Vec<(i64, i32)> = ctx.db.lock().await
