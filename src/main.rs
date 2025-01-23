@@ -818,10 +818,15 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
             let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
             let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
             if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
-                (y..rowspan+y).for_each(|y| { spans.insert((y, x), (colspan, text.clone())); });
+                (y+1..rowspan+y).for_each(|y| {
+                    spans.insert((y, std::cmp::max(x as i32 - 1, 0) as usize),
+                                 (colspan, text.clone()));
+                });
             }
 
-            let (colspan, text) = spans.remove(&(y, x)).unwrap_or((colspan, text));
+            if let Some((colspan, text)) = spans.remove(&(y, x)) {
+                (0..colspan).for_each(|_| cols.push(text.clone()));
+            }
             (0..colspan).for_each(|_| cols.push(text.clone()));
         }
         if cols.iter().any(|col| !col.is_empty()) {
