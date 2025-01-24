@@ -500,7 +500,7 @@ struct ReminderCtx<'a> {
     reminders: BinaryHeap<Reminder>,
     rx: &'a mut Receiver<Event>,
     db: Mutex<Connection>,
-    schedule: BTreeSet<String>,
+    schedule: BTreeSet<Schedule>,
 }
 
 impl<'a> ReminderCtx<'a> {
@@ -573,15 +573,29 @@ impl<'a> ReminderCtx<'a> {
     }
 }
 
-async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
+async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<Schedule>> {
     let sched = format_schedule(&fetch_schedule().await.ok()?);
-    let mut diff: Vec<_> = sched.difference(&ctx.schedule).map(|x| x.clone()).collect();
+    let diff = sched.difference(&ctx.schedule).map(|x| x.clone()).collect();
     ctx.schedule = sched;
-    diff.reverse();
     Some(diff)
 }
 
-fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<String> {
+#[derive(Eq, PartialEq, Clone)]
+struct Schedule(usize, String);
+
+impl PartialOrd for Schedule {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Schedule {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<Schedule> {
     sched.iter().enumerate()
         .filter_map(|(y, row)| Some((row.iter().enumerate()
              .filter_map(|(x, col)| col.find("11А").map(|_| x))
@@ -604,18 +618,21 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<String> {
                 rows.push(format!("{n}: {subj}"))
             }
             rows[0..rows.len()-last_empty_count].join("\n")
-        }).collect()
+        })
+    .enumerate()
+    .map(|(a, b)| Schedule(a, b))
+    .collect()
 }
 
-async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+async fn remind_subscribers(sched: &Vec<Schedule>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
     let chats = ctx.db.lock().await
         .prepare("SELECT chat FROM Subscribers")?
         .query_map([], |row| row.get::<usize, i64>(0))?
         .filter_map(|x| x.ok())
         .collect::<Vec<_>>();
     for chat in chats {
-        for s in sched.iter().rev() {
-            ctx.send_message(ChatId(chat), &s).await?;
+        for s in sched.iter() {
+            ctx.send_message(ChatId(chat), &s.1).await?;
         }
     }
     Ok(())
@@ -773,8 +790,8 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                      ctx.send_message(chat, msg).await?;
                 },
                 Event::Schedule(chat) => {
-                    for s in format_schedule(&fetch_schedule().await?).iter().rev() {
-                        ctx.send_message(chat, &s).await?;
+                    for s in format_schedule(&fetch_schedule().await?) {
+                        ctx.send_message(chat, &s.1).await?;
                     }
                 },
                 Event::DismissAll(chat) => {
