@@ -79,11 +79,11 @@ impl FromStr for Time {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Define the regex pattern
-        let re = Regex::new(r"^(?:(\d{1,2})\.(\d{1,2})_)?(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$").unwrap();
+        let re = Regex::new(r"^(?:(?:(\d{1,2})\.)?(\d{1,2})_)?(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$").unwrap();
         // Match the input string against the regex
         if let Some(caps) = re.captures(s) {
-            let day = caps.get(1).map(|m| m.as_str().parse::<u32>().unwrap());
-            let month = caps.get(2).map(|m| m.as_str().parse::<u32>().unwrap());
+            let month = caps.get(1).map(|m| m.as_str().parse::<u32>().unwrap());
+            let day = caps.get(2).map(|m| m.as_str().parse::<u32>().unwrap());
             let hour = caps[3].parse::<u32>().map_err(|_| "Invalid hour")?;
             let minute = caps[4].parse::<u32>().map_err(|_| "Invalid minute")?;
             let second = caps.get(5).map(|m| m.as_str().parse::<u32>().unwrap());
