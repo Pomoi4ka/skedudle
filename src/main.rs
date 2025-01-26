@@ -13,6 +13,7 @@ use std::fmt::Display;
 use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
 use scraper::{Html, Selector};
+use serde::{Deserialize};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -153,6 +154,76 @@ fn instant_to_timestamp(i: Instant) -> i64 {
     Local::now().timestamp() + ((i - Instant::now()).as_secs() as i64)
 }
 
+const REMINDER_PAGE_SIZE: u32 = 8;
+
+#[derive(Deserialize)]
+struct ReminderPage {
+    page: u32,
+    total_pages: u32,
+    reminder_ids: Vec<u64>,
+}
+
+impl ReminderPage {
+    fn new() -> Self {
+        Self {
+            page: 0,
+            total_pages: 0,
+            reminder_ids: vec![],
+        }
+    }
+
+    async fn get_active_reminders_count(ctx: &ReminderCtx<'_>, chat: ChatId) -> Result<u32, Error> {
+        Ok(ctx.db.lock().await
+            .query_row("SELECT COUNT(rowid) FROM ActiveReminders WHERE chat = ?1",
+                       params![chat.0], |x| x.get::<usize, u32>(0))?)
+    }
+
+    async fn get_active_reminders(from_page: u32, ctx: &ReminderCtx<'_>, chat: ChatId) -> Option<Vec<(String, i64, u64)>> {
+        Some(ctx.db.lock().await
+             .prepare("SELECT message, firetime, message_id FROM ActiveReminders WHERE chat = ?1 ORDER BY message_id ASC LIMIT ?2 OFFSET ?3").ok()?
+             .query_map(params![chat.0, REMINDER_PAGE_SIZE, (from_page - 1) * REMINDER_PAGE_SIZE],
+                        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).ok()?
+             .filter_map(|x| Some(x.ok()?))
+             .collect::<Vec<_>>())
+    }
+
+    async fn get_active_keyboard(ctx: &ReminderCtx<'_>, chat: ChatId, page: u32) -> InlineKeyboardMarkup {
+        let total_pages = if let Ok(num_active_rems) = Self::get_active_reminders_count(ctx, chat).await
+        {
+            (num_active_rems + REMINDER_PAGE_SIZE - 1) / REMINDER_PAGE_SIZE
+        } else {
+            0
+        };
+        if total_pages == 0 {
+            return InlineKeyboardMarkup::new(vec![vec![]]);
+        }
+
+        let page = std::cmp::min(total_pages, page);
+        let buttons: Vec<_> = if let Some(reminders) = Self::get_active_reminders(page, ctx, chat).await {
+            let placeholder = &"z".to_string();
+            let controls = [if page > 1 {("←", &format!("page_active:{}", page - 1))} else {("×", placeholder)},
+                            (&format!("{page} | {}", total_pages), placeholder),
+                            if page < total_pages {("→", &format!("page_active:{}", page + 1))} else {("×", placeholder)}];
+            reminders.iter()
+                .map(|x| InlineKeyboardButton::callback(
+                    format!("{} | {}", x.0, timestamp_to_string(x.1)),
+                    format!("dismiss:{}:{}", page, x.2)))
+                .map(|x| vec![x])
+                .chain(vec![controls.iter()
+                            .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
+                            .collect::<Vec<_>>()])
+                .chain([("Close", "close")].iter()
+                       .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
+                       .map(|x| vec![x])
+                       .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        InlineKeyboardMarkup::new(buttons)
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Reminder {
     id: u64,
@@ -184,7 +255,7 @@ impl Reminder {
             let buttons: Vec<_> = vec![
                 ["Dismiss"]
                     .iter()
-                    .map(|&x| InlineKeyboardButton::callback(x.to_owned(), x.to_owned()))
+                    .map(|&x| InlineKeyboardButton::callback(x.to_owned(), "dismiss_btn"))
                     .collect::<Vec<_>>()];
 
             InlineKeyboardMarkup::new(buttons)
@@ -231,6 +302,10 @@ struct Counter {
     count: i64,
 }
 
+enum KeyboardType {
+    ActiveReminders,
+}
+
 #[deny(dead_code)]
 enum Event {
     Counters(ChatId),
@@ -246,6 +321,7 @@ enum Event {
     ScheduleSubscribe(ChatId),
     ScheduleUnsubscribe(ChatId),
     Schedule(ChatId),
+    UpdateKeyboard(KeyboardType, MessageId, ChatId, u32),
 }
 
 impl PartialOrd for Reminder {
@@ -571,6 +647,13 @@ impl<'a> ReminderCtx<'a> {
     {
         Ok(self.bot.send_message(id, escape_service(message)).parse_mode(ParseMode::MarkdownV2).await?)
     }
+
+    async fn send_message_markdown_markup(&self, id: ChatId, message: &str, keyboard: InlineKeyboardMarkup) -> Result<Message, Error>
+    {
+        Ok(self.bot.send_message(id, escape_service(message))
+           .reply_markup(keyboard)
+           .parse_mode(ParseMode::MarkdownV2).await?)
+    }
 }
 
 async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<Schedule>> {
@@ -634,6 +717,28 @@ async fn remind_subscribers(sched: &Vec<Schedule>, ctx: &ReminderCtx<'_>) -> Res
         for s in sched.iter() {
             ctx.send_message(ChatId(chat), &s.1).await?;
         }
+    }
+    Ok(())
+}
+
+async fn update_keyboard
+    (ctx: &mut ReminderCtx<'_>,
+     kbt: KeyboardType,
+     msg_id: MessageId,
+     chat_id: ChatId,
+     page: u32
+    ) -> Result<(), Error>
+{
+    match kbt {
+        KeyboardType::ActiveReminders => {
+            if ReminderPage::get_active_reminders_count(ctx, chat_id).await? > 0 {
+                ctx.bot.edit_message_reply_markup(chat_id, msg_id)
+                    .reply_markup(ReminderPage::get_active_keyboard(ctx, chat_id, page).await)
+                    .await?;
+            } else {
+                ctx.bot.edit_message_text(chat_id, msg_id, "No active reminders").await?;
+            }
+        },
     }
     Ok(())
 }
@@ -740,21 +845,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 Event::ActiveReminders(chat) => {
                     let mut answer = String::new();
                     answer.push_str("📄 Active reminders:\n");
-                    for (message, firetime, period)
-                        in ctx.db.lock().await
-                        .prepare("SELECT message, firetime, period FROM ActiveReminders WHERE chat = ?1")?
-                        .query_map(params![chat.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                        .filter_map(|x: Result<(Option<String>, i64, Option<u64>), _>| x.ok())
-                    {
-                        let message = match &message {
-                            None => "_\\*no message\\*_",
-                            Some(message) => message
-                        };
-                        let period = Fmt(period.map(|x| Duration::from_secs(x)))
-                            .unwrap().map_or("".into(), |x| format!(" every {x}"));
-                        answer.push_str(&format!("  fires at {}{}: {message}\n", timestamp_to_string(firetime), period));
-                    }
-                    ctx.send_message_markdown(chat, &answer).await?;
+                    ctx.send_message_markdown_markup(chat, &answer, ReminderPage::get_active_keyboard(ctx, chat, 1).await).await?;
                 },
                 Event::RemoveCounter(chat, names) => {
                     let mut failed = vec![];
@@ -805,7 +896,10 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     }
                     let msg = format!("{} active reminders dismissed", active.len());
                     ctx.send_message(chat, &msg).await?;
-            },
+                },
+                Event::UpdateKeyboard(kbt, msg_id, chat_id, updt) => {
+                    update_keyboard(ctx, kbt, msg_id, chat_id, updt).await?;
+                },
             }
         }
     }
@@ -850,12 +944,29 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
     if let Some(ref data) = q.data {
         bot.answer_callback_query(q.id).await?;
-        if data != "Dismiss" {
-            return Ok(())
-        }
+
+        let command: Vec<_> = data.split(":").collect();
 
         if let Some(message) = q.message {
-            tx.send(Event::Dismiss(message.chat().id, message.id())).await.unwrap();
+            match command[..] {
+                ["dismiss_btn"] => {
+                    tx.send(Event::Dismiss(message.chat().id, message.id())).await.unwrap();
+                },
+                ["close"] => {
+                    bot.edit_message_text(message.chat().id, message.id(), "_\\*Closed\\*_")
+                        .parse_mode(ParseMode::MarkdownV2).await?;
+                },
+                ["dismiss", page, message_id] => if let Ok(page) = page.parse::<u32>() {
+                    if let Some(message_id) = message_id.parse::<i32>().map(|x| MessageId(x)).ok() {
+                        tx.send(Event::Dismiss(message.chat().id, message_id)).await.unwrap();
+                        tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
+                    }
+                },
+                ["page_active", page] => if let Ok(page) = page.parse::<u32>() {
+                    tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
+                },
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -893,8 +1004,6 @@ chat INTEGER NOT NULL PRIMARY KEY
 
 #[tokio::main]
 async fn main() {
-    pretty_env_logger::init();
-
     let bot = Bot::from_env();
     let schema = dptree::entry()
         .branch(Update::filter_callback_query().endpoint(callback))
