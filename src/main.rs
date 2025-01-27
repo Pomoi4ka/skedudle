@@ -160,42 +160,44 @@ async fn get_active_reminders(from_page: u32, ctx: &ReminderCtx<'_>, chat: ChatI
          .collect::<Vec<_>>())
 }
 
-async fn get_active_keyboard(ctx: &ReminderCtx<'_>, chat: ChatId, page: u32) -> InlineKeyboardMarkup {
-    let total_pages = if let Ok(num_active_rems) = get_active_reminders_count(ctx, chat).await
-    {
-        (num_active_rems + REMINDER_PAGE_SIZE - 1) / REMINDER_PAGE_SIZE
-    } else {
-        0
-    };
-    if total_pages == 0 {
-        return InlineKeyboardMarkup::new(vec![vec![]]);
-    }
+async fn get_keyboard(ctx: &ReminderCtx<'_>, chat: ChatId, page: u32, kbt: KeyboardType) -> InlineKeyboardMarkup {
+    let (total_pages, buttons, page_name) = match kbt {
+        KeyboardType::ActiveReminders => {
+            let total_pages = get_active_reminders_count(ctx, chat).await
+                .map(|x| (x + REMINDER_PAGE_SIZE - 1) / REMINDER_PAGE_SIZE).unwrap_or(0);
+            if total_pages == 0 {
+                return InlineKeyboardMarkup::new(vec![vec![]]);
+            }
+            let page = std::cmp::min(total_pages, page);
 
-    let page = std::cmp::min(total_pages, page);
-    let buttons: Vec<_> = if let Some(reminders) = get_active_reminders(page, ctx, chat).await {
-        let placeholder = &"z".to_string();
-        let controls = [if page > 1 {("←", &format!("page_active:{}", page - 1))} else {("×", placeholder)},
-                        (&format!("{page} | {}", total_pages), placeholder),
-                        if page < total_pages {("→", &format!("page_active:{}", page + 1))} else {("×", placeholder)}];
-        reminders.iter()
-            .map(|x| InlineKeyboardButton::callback(
-                format!("{} | {}", x.0, timestamp_to_string(x.1)),
-                format!("dismiss:{}:{}", page, x.2)))
-            .map(|x| vec![x])
-            .chain(vec![controls.iter()
-                        .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
-                        .collect::<Vec<_>>()])
-            .chain([("Close", "close")].iter()
-                   .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
-                   .map(|x| vec![x])
-                   .collect::<Vec<_>>())
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
+            (total_pages,
+             get_active_reminders(page, ctx, chat).await.map(
+                 |reminders| reminders.iter()
+                     .map(|x| InlineKeyboardButton::callback(
+                         format!("{} | {}", x.0, timestamp_to_string(x.1)),
+                         format!("dismiss:{}:{}", page, x.2)))
+                     .map(|x| vec![x]).collect()
+             ).unwrap_or(vec![]), "page_active")
+        },
     };
+
+
+    let placeholder = &"z".to_string();
+    let controls = [if page > 1 {("←", &format!("{}:{}", page_name, page - 1))} else {("×", placeholder)},
+                    (&format!("{page} | {}", total_pages), placeholder),
+                    if page < total_pages {("→", &format!("{}:{}", page_name, page + 1))} else {("×", placeholder)}];
+    let buttons: Vec<_> = buttons.iter()
+        .map(|x| x.clone())
+        .chain(vec![controls.iter()
+                    .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
+                    .collect::<Vec<_>>()])
+        .chain([("Close", "close")].iter()
+               .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
+               .map(|x| vec![x])
+               .collect::<Vec<_>>())
+        .collect::<Vec<_>>();
     InlineKeyboardMarkup::new(buttons)
 }
-
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Reminder {
@@ -706,7 +708,7 @@ async fn update_keyboard
         KeyboardType::ActiveReminders => {
             if get_active_reminders_count(ctx, chat_id).await? > 0 {
                 ctx.bot.edit_message_reply_markup(chat_id, msg_id)
-                    .reply_markup(get_active_keyboard(ctx, chat_id, page).await)
+                    .reply_markup(get_keyboard(ctx, chat_id, page, kbt).await)
                     .await?;
             } else {
                 ctx.bot.edit_message_text(chat_id, msg_id, "No active reminders").await?;
@@ -817,8 +819,13 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 },
                 Event::ActiveReminders(chat) => {
                     let mut answer = String::new();
-                    answer.push_str("📄 Active reminders:\n");
-                    ctx.send_message_markdown_markup(chat, &answer, get_active_keyboard(ctx, chat, 1).await).await?;
+
+                    answer.push_str(if get_active_reminders_count(ctx, chat).await? > 0 {
+                        "📄 Active reminders:\n"
+                    } else {
+                        "No active reminders"
+                    });
+                    ctx.send_message_markdown_markup(chat, &answer, get_keyboard(ctx, chat, 1, KeyboardType::ActiveReminders).await).await?;
                 },
                 Event::RemoveCounter(chat, names) => {
                     let mut failed = vec![];
