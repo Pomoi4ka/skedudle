@@ -225,6 +225,7 @@ struct Counter {
 
 enum KeyboardType {
     ActiveReminders,
+    Reminders
 }
 
 #[deny(dead_code)]
@@ -543,6 +544,15 @@ impl<'a> ReminderCtx<'a> {
                         self.bot.edit_message_text(chat_id, msg_id, "No active reminders").await?;
                 }
             },
+            KeyboardType::Reminders => {
+                if self.reminders.len() > 0 {
+                    self.bot.edit_message_reply_markup(chat_id, msg_id)
+                        .reply_markup(self.get_keyboard(chat_id, page, kbt).await)
+                        .await?;
+                } else {
+                    self.bot.edit_message_text(chat_id, msg_id, "No reminders").await?;
+                }
+            },
         }
         Ok(())
     }
@@ -577,10 +587,20 @@ impl<'a> ReminderCtx<'a> {
                      |reminders| reminders.iter()
                      .map(|x| InlineKeyboardButton::callback(
                              format!("{} | {}", x.0, timestamp_to_string(x.1)),
-                             format!("dismiss:{}:{}", page, x.2)))
+                             format!("dismiss:{page}:{}", x.2)))
                      .map(|x| vec![x]).collect()
                  ).unwrap_or(vec![]), "page_active")
             },
+            KeyboardType::Reminders => (
+                (self.reminders.len() + REMINDER_PAGE_SIZE as usize - 1) as u32/ REMINDER_PAGE_SIZE,
+                self.reminders.iter().enumerate()
+                    .map(|(i, x)| InlineKeyboardButton::callback(
+                            format!("{} | {}{}", x.message, Fmt(x.firetime),
+                                    x.period.map(|x| format!("every {}", Fmt(x))).unwrap_or("".to_string())),
+                            format!("remove:{page}:{i}"))
+                    ).map(|x| vec![x])
+                    .collect(), "page_reminders"
+            )
         };
 
         let placeholder = &"z".to_string();
@@ -759,21 +779,12 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                     }).await?;
                 },
                 Event::Reminders(chat) => {
-                    let mut answer = String::new();
-                    answer.push_str("📄 Reminders:\n");
-                    for (i, Reminder {message, period, firetime, ..})
-                    in ctx.reminders
-                        .iter()
-                        .filter(|x| x.chat == chat)
-                        .enumerate()
-                    {
-                        answer.push_str(&format!("  🕒 {i}: {message} fires at {}", Fmt(*firetime)));
-                        if let Some(period) = period {
-                            answer.push_str(&format!(" 🔃 {}", Fmt(*period)));
-                        }
-                        answer.push_str("\n");
-                    }
-                    ctx.send_message(chat, &answer).await?;
+                    let answer = if ctx.reminders.len() > 1 {
+                        "📄 Reminders:\n"
+                    } else {
+                        "No reminders is set"
+                    };
+                    ctx.send_message_markdown_markup(chat, answer, ctx.get_keyboard(chat, 1, KeyboardType::Reminders).await).await?;
                 },
                 Event::Inc(chat, name) => {
                     ctx.send_message(chat, &match ctx.increment_counter(chat, &name).await {
