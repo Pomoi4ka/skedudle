@@ -789,7 +789,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
                 },
                 Event::Reminders(chat) => {
-                    let answer = if ctx.reminders.len() > 1 {
+                    let answer = if ctx.reminders.len() > 0 {
                         "📄 Reminders:\n"
                     } else {
                         "No reminders is set"
