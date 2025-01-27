@@ -233,7 +233,7 @@ enum Event {
     Counters(ChatId),
     CreateCounter(ChatId, Counter),
     RemoveCounter(ChatId, Vec<String>),
-    RemoveReminder(ChatId, Vec<u32>),
+    RemoveReminder(u64),
     Remind(Reminder),
     Reminders(ChatId),
     ActiveReminders(ChatId),
@@ -363,22 +363,6 @@ async fn new_counter(ctx: EventCtx<'_>) {
     };
 }
 
-async fn remove_reminder(ctx: EventCtx<'_>) {
-    match ctx.args[..] {
-        [_, ..] => {
-            let ids = ctx.args
-                .iter()
-                .map(|x| x.parse::<u32>())
-                .collect::<Result<Vec<u32>, _>>();
-            match ids {
-                Err(_) => ctx.send_message("❌ Some id is in incorrect form".to_string()).await,
-                Ok(ids) => ctx.tx.send(Event::RemoveReminder(ctx.chat.id, ids)).await.unwrap(),
-            }
-        },
-        [] => ctx.send_message("⚠ Expected ids of the reminders".to_string()).await,
-    }
-}
-
 async fn list_counters(ctx: EventCtx<'_>) {
     ctx.tx.send(Event::Counters(ctx.chat.id)).await.unwrap();
 }
@@ -393,7 +377,6 @@ async fn schedule_unsubscribe(ctx: EventCtx<'_>) {
 
 #[deny(dead_code)]
 enum CommandEnums {
-    RemoveReminder,
     Reminders,
     Remind,
     NewCounter,
@@ -412,7 +395,6 @@ impl Commands<'_> {
             commands: HashMap::from([
                 ("/dismissall",          (CommandEnums::DismissAll,           "Dismiss all acitive reminders")),
                 ("/activereminders",     (CommandEnums::ActiveReminders,      "List reminders that wasn't dismissed")),
-                ("/removereminder",      (CommandEnums::RemoveReminder,       "Remove reminder by specified id")),
                 ("/reminders",           (CommandEnums::Reminders,            "List active reminders")),
                 ("/remind",              (CommandEnums::Remind,               "Create reminder")),
                 ("/createcounter",       (CommandEnums::NewCounter,           "Create a new counter")),
@@ -433,7 +415,6 @@ impl Commands<'_> {
 impl CommandEnums {
     async fn run(&self, ctx: EventCtx<'_>) {
         match self {
-            Self::RemoveReminder      => remove_reminder(ctx).await,
             Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
             Self::Remind              => remind(ctx).await,
             Self::NewCounter          => new_counter(ctx).await,
@@ -593,11 +574,12 @@ impl<'a> ReminderCtx<'a> {
             },
             KeyboardType::Reminders => (
                 (self.reminders.len() + REMINDER_PAGE_SIZE as usize - 1) as u32/ REMINDER_PAGE_SIZE,
-                self.reminders.iter().enumerate()
-                    .map(|(i, x)| InlineKeyboardButton::callback(
+                self.reminders.iter().skip(((page - 1) * REMINDER_PAGE_SIZE) as usize)
+                    .take(REMINDER_PAGE_SIZE as usize)
+                    .map(|x| InlineKeyboardButton::callback(
                             format!("{} | {}{}", x.message, Fmt(x.firetime),
-                                    x.period.map(|x| format!("every {}", Fmt(x))).unwrap_or("".to_string())),
-                            format!("remove:{page}:{i}"))
+                                    x.period.map(|x| format!(" every {}", Fmt(x))).unwrap_or("".to_string())),
+                            format!("remove:{page}:{}", x.id))
                     ).map(|x| vec![x])
                     .collect(), "page_reminders"
             )
@@ -751,32 +733,10 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
         },
         Some(resp) = ctx.rx.recv() => {
             match resp {
-                Event::RemoveReminder(chat, mut rems) => {
-                    rems.sort();
-                    rems.reverse();
-                    let mut orems = ctx.reminders
-                        .iter()
-                        .filter(|x| x.chat == chat)
-                        .map(|x| x.clone())
-                        .collect::<Vec<_>>();
-                    ctx.reminders.retain(|x| x.chat != chat);
-                    let mut failed: Vec<usize> = vec![];
-                    for x in rems {
-                        let x = x as usize;
-                        if x < orems.len() {
-                            ctx.db.lock().await
-                                .execute("DELETE FROM Reminders WHERE id = ?1",
-                                         params![orems[x].id])?;
-                            orems.remove(x);
-                        } else {
-                            failed.push(x);
-                        }
-                    }
-                    ctx.reminders.append(&mut BinaryHeap::from(orems));
-                    ctx.send_message(chat, &match failed[..] {
-                        [] => "✅ Removed reminders".to_string(),
-                        _ => format!("⚠ Invalid indecies: {}", failed.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")),
-                    }).await?;
+                Event::RemoveReminder(id) => {
+                    ctx.reminders.retain(|x| x.id != id);
+                    ctx.db.lock().await
+                        .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
                 },
                 Event::Reminders(chat) => {
                     let answer = if ctx.reminders.len() > 1 {
@@ -952,8 +912,17 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
                         tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
                     }
                 },
+                ["remove", page, id] => if let Ok(page) = page.parse::<u32>() {
+                    if let Some(id) = id.parse::<u64>().ok() {
+                        tx.send(Event::RemoveReminder(id)).await.unwrap();
+                        tx.send(Event::UpdateKeyboard(KeyboardType::Reminders, message.id(), message.chat().id, page)).await.unwrap();
+                    }
+                },
                 ["page_active", page] => if let Ok(page) = page.parse::<u32>() {
                     tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
+                },
+                ["page_reminders", page] => if let Ok(page) = page.parse::<u32>() {
+                    tx.send(Event::UpdateKeyboard(KeyboardType::Reminders, message.id(), message.chat().id, page)).await.unwrap();
                 },
                 _ => {}
             }
