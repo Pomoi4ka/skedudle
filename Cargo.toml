@@ -7,11 +7,9 @@ edition = "2021"
 
 [dependencies]
 teloxide = { version = "0.13", features = ["macros"] }
-log = "0.4"
-pretty_env_logger = "0.5"
 tokio = { version =  "1.8", features = ["rt-multi-thread", "macros"] }
 regex = "1"
 chrono = "0.4"
 rusqlite = { version = "0.32.0", features = ["bundled"] }
 scraper = "0.22.0"
-reqwest = "0.12.12"
+reqwest = "0.11.27"
