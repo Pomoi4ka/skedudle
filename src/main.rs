@@ -490,9 +490,8 @@ impl<'a> ReminderCtx<'a> {
             BinaryHeap::from_iter(
                 db.prepare("SELECT * FROM Reminders")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
-                    .map(|x| x.unwrap())
-                    .map(|(id, chat, firetime, period, message):
-                         (u64, i64, i64, Option<u64>, Option<String>) | Reminder {
+                    .filter_map(|x| Some(x.ok()?))
+                    .map(|(id, chat, firetime, period, message)| Reminder {
                              id,
                              chat: ChatId(chat),
                              firetime: timestamp_to_instant(firetime),
@@ -1030,6 +1029,9 @@ async fn main() {
                 Err(e) => panic!("Could not create reminder context: {e}"),
                 Ok(ctx) => ctx,
             };
+            if let Ok(Ok(1)) = std::env::var("INITIAL_SCHEDULE_NOTIFY").map(|x| x.parse()) else {
+                checkout_schedule(&mut ctx);
+            }
             loop {
                 if let Err(e) = reminder_loop(&mut ctx).await {
                     eprintln!("Remider loop returned error: {e}");
