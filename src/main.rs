@@ -17,8 +17,8 @@ use scraper::{Html, Selector};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 fn escape_service(s: &str) -> String {
-    const CHARS: [char; 10] = [
-        '>', '#', '+', '-', '=', '|', '{', '}', '.', '!'
+    const CHARS: [char; 12] = [
+        '>', '#', '+', '-', '=', '|', '{', '}', '.', '!', '(', ')'
     ];
 
     s.chars().fold(String::with_capacity(s.len()), |mut s, c| {
