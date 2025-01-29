@@ -537,7 +537,7 @@ impl<'a> ReminderCtx<'a> {
                 }
             },
             KeyboardType::Reminders => {
-                if self.reminders.len() > 0 {
+                if self.reminders.iter().filter(|x| x.chat == chat_id).count() > 0 {
                     self.bot.edit_message_reply_markup(chat_id, msg_id)
                         .reply_markup(self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
@@ -599,7 +599,8 @@ impl<'a> ReminderCtx<'a> {
                  ).unwrap_or(vec![]), "page_active")
             },
             KeyboardType::Reminders => {
-                let total_pages = (self.reminders.len() + REMINDER_PAGE_SIZE as usize - 1) as u64 / REMINDER_PAGE_SIZE;
+                let total_pages = (self.reminders.iter().filter(|x| x.chat == chat).count()
+                                   + REMINDER_PAGE_SIZE as usize - 1) as u64 / REMINDER_PAGE_SIZE;
                 if total_pages == 0 {
                     return InlineKeyboardMarkup::new(vec![vec![]]);
                 }
@@ -793,7 +794,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                         .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
                 },
                 Event::Reminders(chat) => {
-                    let answer = if ctx.reminders.len() > 0 {
+                    let answer = if ctx.reminders.iter().filter(|x| x.chat == chat).count() > 0 {
                         "📄 Reminders:\n"
                     } else {
                         "No reminders is set"
