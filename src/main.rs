@@ -491,7 +491,8 @@ impl<'a> ReminderCtx<'a> {
                 db.prepare("SELECT * FROM Reminders")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
                     .filter_map(|x| Some(x.ok()?))
-                    .map(|(id, chat, firetime, period, message)| Reminder {
+                    .map(|(id, chat, firetime, period, message):
+                         (_, _, _, Option<u64>, Option<String>)| Reminder {
                              id,
                              chat: ChatId(chat),
                              firetime: timestamp_to_instant(firetime),
@@ -1029,9 +1030,9 @@ async fn main() {
                 Err(e) => panic!("Could not create reminder context: {e}"),
                 Ok(ctx) => ctx,
             };
-            if let Ok(Ok(1)) = std::env::var("INITIAL_SCHEDULE_NOTIFY").map(|x| x.parse()) else {
-                checkout_schedule(&mut ctx);
-            }
+            if Ok(Ok(1)) != std::env::var("INITIAL_SCHEDULE_NOTIFY").map(|x| x.parse()) {
+                checkout_schedule(&mut ctx).await;
+            };
             loop {
                 if let Err(e) = reminder_loop(&mut ctx).await {
                     eprintln!("Remider loop returned error: {e}");
