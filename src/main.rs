@@ -450,7 +450,7 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
     };
     match command.chars().next() {
         Some('/') => {
-            if let Some(command) = commands.commands.get(command) {
+            if let Some(command) = commands.commands.get(command.split("@").next().unwrap()) {
                 command.0.run(command_ctx).await;
             } else {
                 command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
