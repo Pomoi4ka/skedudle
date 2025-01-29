@@ -740,7 +740,9 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<Schedule> {
 
             let mut last_empty_count = 0;
             let mut rows = vec![];
-            for (n, subj) in get_col(0).iter().zip(get_col(col)).skip(1) {
+            for (n, subj) in get_col(0).iter()
+                .take_while(|x| x.chars().all(|x| x.is_digit(10)))
+                .zip(get_col(col)).skip(1) {
                 if n.is_empty() { break; }
                 match subj.as_str() {
                     "" => last_empty_count += 1,
@@ -907,20 +909,22 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
     let mut table = vec![];
     let mut spans = HashMap::new();
     for (y, row) in table_elem.select(&Selector::parse("tr").unwrap()).enumerate() {
+        let mut x = 0;
         let mut cols = vec![];
-        for (x, col) in row.select(&Selector::parse("td").unwrap()).enumerate() {
+        for col in row.select(&Selector::parse("td").unwrap()) {
             let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
             let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
             if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
                 (y+1..rowspan+y).for_each(|y| {
-                    spans.insert((y, std::cmp::max(x as i32 - 1, 0) as usize),
-                                 (colspan, text.clone()));
+                    spans.insert((y, x), (colspan, text.clone()));
                 });
             }
 
             (0..colspan).for_each(|_| cols.push(text.clone()));
+            x += colspan;
             if let Some((colspan, text)) = spans.remove(&(y, x)) {
                 (0..colspan).for_each(|_| cols.push(text.clone()));
+                x += colspan;
             }
         }
         if cols.iter().any(|col| !col.is_empty()) {
