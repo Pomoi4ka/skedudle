@@ -606,14 +606,16 @@ impl<'a> ReminderCtx<'a> {
                 let page = std::cmp::min(total_pages, page);
 
                 (total_pages,
-                self.reminders.iter().skip(((page - 1) * REMINDER_PAGE_SIZE) as usize)
-                    .take(REMINDER_PAGE_SIZE as usize)
-                    .map(|x| InlineKeyboardButton::callback(
-                            format!("{} | {}{}", x.message, Fmt(x.firetime),
-                                    x.period.map(|x| format!(" every {}", Fmt(x))).unwrap_or("".to_string())),
-                            format!("remove:{page}:{}", x.id))
-                    ).map(|x| vec![x]).collect(),
-                "page_reminders"
+                 self.reminders.iter()
+                 .filter(|x| x.chat == chat)
+                 .skip(((page - 1) * REMINDER_PAGE_SIZE) as usize)
+                 .take(REMINDER_PAGE_SIZE as usize)
+                 .map(|x| InlineKeyboardButton::callback(
+                     format!("{} | {}{}", x.message, Fmt(x.firetime),
+                             x.period.map(|x| format!(" every {}", Fmt(x))).unwrap_or("".to_string())),
+                     format!("remove:{page}:{}", x.id))
+                 ).map(|x| vec![x]).collect(),
+                 "page_reminders"
                 )
             },
             KeyboardType::Counters => {
