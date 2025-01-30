@@ -263,7 +263,8 @@ struct EventCtx<'a> {
     bot: &'a Bot,
     chat: &'a Chat,
     tx: &'a Sender<Event>,
-    args: &'a Vec<&'a str>
+    args: &'a Vec<&'a str>,
+    commands: &'a Commands<'a>
 }
 
 impl<'a> EventCtx<'a> {
@@ -388,12 +389,14 @@ enum CommandEnums {
     ScheduleUnsubscribe,
     Schedule,
     DismissAll,
+    Start
 }
 
 impl Commands<'_> {
     fn init() -> Arc<Self> {
         Arc::new(Self{
             commands: HashMap::from([
+                ("/start",               (CommandEnums::Start,                "List of commands")),
                 ("/dismissall",          (CommandEnums::DismissAll,           "Dismiss all acitive reminders")),
                 ("/activereminders",     (CommandEnums::ActiveReminders,      "List reminders that wasn't dismissed")),
                 ("/reminders",           (CommandEnums::Reminders,            "List active reminders")),
@@ -413,9 +416,21 @@ impl Commands<'_> {
     }
 }
 
+async fn send_start(ctx: EventCtx<'_>) {
+    let mut cmds = Vec::from_iter(&ctx.commands.commands);
+    cmds.sort_by_key(|x| x.0);
+    let _ = ctx.bot.send_message
+        (ctx.chat.id,
+         cmds.iter().fold(String::new(), |mut s, command| {
+             s.push_str(&format!("{}\n   - {}\n", command.0, command.1.1));
+             s
+         })).await;
+}
+
 impl CommandEnums {
     async fn run(&self, ctx: EventCtx<'_>) {
         match self {
+            Self::Start               => send_start(ctx).await,
             Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
             Self::Remind              => remind(ctx).await,
             Self::NewCounter          => new_counter(ctx).await,
@@ -446,7 +461,8 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
         bot: &bot,
         chat: &chat,
         tx: &tx,
-        args: &args
+        args: &args,
+        commands: &commands,
     };
     match command.chars().next() {
         Some('/') => {
