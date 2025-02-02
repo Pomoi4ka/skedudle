@@ -1,4 +1,4 @@
-use teloxide::{prelude::*, types::{
+use teloxide::{prelude::*, requests::*, types::{
     Chat, BotCommand, InlineKeyboardButton,
     InlineKeyboardMarkup, ParseMode, MessageId
 }};
@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 use scraper::{Html, Selector};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const RETRIES: u32 = 5;
 
 fn escape_service(s: &str) -> String {
     const CHARS: [char; 12] = [
@@ -185,9 +187,8 @@ impl Reminder {
             "" => "_\\*no message\\*_",
             _ => &self.message
         };
-        let message = ctx.bot.send_message(self.chat, escape_service(message))
-            .parse_mode(ParseMode::MarkdownV2)
-            .reply_markup(dismiss_button).await;
+        let message = ctx.send_message_markdown_markup(
+            self.chat, &escape_service(message), dismiss_button).await;
         let _ = if let Some(period) = self.period {
             self.firetime += period;
             ctx.reminders.push(self.clone());
@@ -269,7 +270,7 @@ struct EventCtx<'a> {
 
 impl<'a> EventCtx<'a> {
     async fn send_message(&self, message: String) {
-        let _ = self.bot.send_message(self.chat.id, message).await;
+        let _ = ReminderCtx::wrap_retry(self.bot.send_message(self.chat.id, message)).await;
     }
 }
 
@@ -419,12 +420,13 @@ impl Commands<'_> {
 async fn send_start(ctx: EventCtx<'_>) {
     let mut cmds = Vec::from_iter(&ctx.commands.commands);
     cmds.sort_by_key(|x| x.0);
-    let _ = ctx.bot.send_message
-        (ctx.chat.id,
-         cmds.iter().fold(String::new(), |mut s, command| {
-             s.push_str(&format!("{}\n   - {}\n", command.0, command.1.1));
-             s
-         })).await;
+    let _ = ReminderCtx::wrap_retry
+        (ctx.bot.send_message
+         (ctx.chat.id,
+          cmds.iter().fold(String::new(), |mut s, command| {
+              s.push_str(&format!("{}\n   - {}\n", command.0, command.1.1));
+              s
+          }))).await;
 }
 
 impl CommandEnums {
@@ -536,29 +538,29 @@ impl<'a> ReminderCtx<'a> {
         match kbt {
             KeyboardType::ActiveReminders => {
                 if self.get_active_reminders_count(chat_id).await? > 0 {
-                    self.bot.edit_message_reply_markup(chat_id, msg_id)
-                        .reply_markup(self.get_keyboard(chat_id, page, kbt).await)
+                    self.edit_message_reply_markup
+                        (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
                     } else {
-                        self.bot.edit_message_text(chat_id, msg_id, "No active reminders").await?;
+                        self.edit_message_text(chat_id, msg_id, "No active reminders").await?;
                 }
             },
             KeyboardType::Counters => {
                 if self.get_counter_count(chat_id).await? > 0 {
-                    self.bot.edit_message_reply_markup(chat_id, msg_id)
-                        .reply_markup(self.get_keyboard(chat_id, page, kbt).await)
+                    self.edit_message_reply_markup
+                        (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
                 } else {
-                    self.bot.edit_message_text(chat_id, msg_id, "No counters").await?;
+                    self.edit_message_text(chat_id, msg_id, "No counters").await?;
                 }
             },
             KeyboardType::Reminders => {
                 if self.reminders.iter().filter(|x| x.chat == chat_id).count() > 0 {
-                    self.bot.edit_message_reply_markup(chat_id, msg_id)
-                        .reply_markup(self.get_keyboard(chat_id, page, kbt).await)
+                    self.edit_message_reply_markup
+                        (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
                 } else {
-                    self.bot.edit_message_text(chat_id, msg_id, "No reminders").await?;
+                    self.edit_message_text(chat_id, msg_id, "No reminders").await?;
                 }
             },
         }
@@ -677,8 +679,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn dismiss_message(&self, chat_id: ChatId, message_id: MessageId) -> Result<(), Error> {
-        self.bot.edit_message_text(chat_id, message_id, "_\\*Dismissed\\*_")
-            .parse_mode(ParseMode::MarkdownV2).await?;
+        self.edit_message_text_markdown(chat_id, message_id, "_\\*Dismissed\\*_").await?;
         self.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND chat = ?2",
                                     params![message_id.0, chat_id.0])?;
         Ok(())
@@ -705,8 +706,22 @@ impl<'a> ReminderCtx<'a> {
         Ok(())
     }
 
+    async fn wrap_retry<R, P>(req: R) -> Result<Message, Error>
+    where R: Request<Payload = P, Err = teloxide::RequestError> + Clone,
+          P: Payload<Output = Message>
+    {
+        let mut attempt = 0;
+        while attempt < RETRIES {
+            match req.clone().send().await {
+                Ok(message) => return Ok(message),
+                Err(_) => attempt += 1
+            }
+        }
+        Err("Retries exceeded".into())
+    }
+
     async fn send_message(&self, id: ChatId, message: &str) -> Result<Message, Error> {
-        Ok(self.bot.send_message(id, message).await?)
+        Ok(Self::wrap_retry(self.bot.send_message(id, message)).await?)
     }
 
     async fn increment_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
@@ -717,9 +732,21 @@ impl<'a> ReminderCtx<'a> {
 
     async fn send_message_markdown_markup(&self, id: ChatId, message: &str, keyboard: InlineKeyboardMarkup) -> Result<Message, Error>
     {
-        Ok(self.bot.send_message(id, escape_service(message))
-           .reply_markup(keyboard)
-           .parse_mode(ParseMode::MarkdownV2).await?)
+        Ok(Self::wrap_retry(self.bot.send_message(id, escape_service(message))
+                            .reply_markup(keyboard)
+                            .parse_mode(ParseMode::MarkdownV2)).await?)
+    }
+
+    async fn edit_message_reply_markup(&self, chat: ChatId, msg_id: MessageId, ikb: InlineKeyboardMarkup) -> Result<Message, Error> {
+        Ok(Self::wrap_retry(self.bot.edit_message_reply_markup(chat, msg_id).reply_markup(ikb)).await?)
+    }
+
+    async fn edit_message_text(&self, chat: ChatId, msg_id: MessageId, new_text: &str) -> Result<Message, Error> {
+        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text)).await?)
+    }
+
+    async fn edit_message_text_markdown(&self, chat: ChatId, msg_id: MessageId, new_text: &str) -> Result<Message, Error> {
+        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text).parse_mode(ParseMode::MarkdownV2)).await?)
     }
 }
 
