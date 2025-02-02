@@ -1058,7 +1058,7 @@ async fn main() {
             };
             loop {
                 if let Err(e) = reminder_loop(&mut ctx).await {
-                    eprintln!("Remider loop returned error: {e}");
+                    eprintln!("Reminder loop returned error: {e}");
                 }
             }
         });
