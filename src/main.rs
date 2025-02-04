@@ -1,7 +1,7 @@
 use teloxide::{prelude::*, requests::*, types::{
     Chat, BotCommand, InlineKeyboardButton,
-    InlineKeyboardMarkup, ParseMode, MessageId
-}};
+    InlineKeyboardMarkup, ParseMode, MessageId,
+}, utils::html::*};
 use std::collections::{BinaryHeap, HashMap, BTreeSet};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -17,20 +17,6 @@ use scraper::{Html, Selector};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const RETRIES: u32 = 5;
-
-fn escape_service(s: &str) -> String {
-    const CHARS: [char; 12] = [
-        '>', '#', '+', '-', '=', '|', '{', '}', '.', '!', '(', ')'
-    ];
-
-    s.chars().fold(String::with_capacity(s.len()), |mut s, c| {
-        if CHARS.contains(&c) {
-            s.push('\\');
-        }
-        s.push(c);
-        s
-    })
-}
 
 #[derive(Debug)]
 struct Time {
@@ -101,7 +87,7 @@ struct Fmt<T>(T);
 
 fn timestamp_to_string(ts: i64) -> String {
     match Local.timestamp_opt(ts, 0) {
-        chrono::LocalResult::None => "\\*died\\*".to_string(),
+        chrono::LocalResult::None => "*died*".to_string(),
         time => time.unwrap().format("%Y-%m-%d %H:%M:%S").to_string(),
     }
 }
@@ -184,11 +170,11 @@ impl Reminder {
             InlineKeyboardMarkup::new(buttons)
         };
         let message = match self.message.as_str() {
-            "" => "_\\*no message\\*_",
+            "" => &italic("*no message*"),
             _ => &self.message
         };
         let message = ctx.send_message_markdown_markup(
-            self.chat, &escape_service(message), dismiss_button).await;
+            self.chat, message, dismiss_button).await;
         let _ = if let Some(period) = self.period {
             self.firetime += period;
             ctx.reminders.push(self.clone());
@@ -679,7 +665,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn dismiss_message(&self, chat_id: ChatId, message_id: MessageId) -> Result<(), Error> {
-        self.edit_message_text_markdown(chat_id, message_id, "_\\*Dismissed\\*_").await?;
+        self.edit_message_text_markdown(chat_id, message_id, &italic("*Dismissed*")).await?;
         self.db.lock().await.execute("DELETE FROM ActiveReminders WHERE message_id = ?1 AND chat = ?2",
                                     params![message_id.0, chat_id.0])?;
         Ok(())
@@ -711,13 +697,17 @@ impl<'a> ReminderCtx<'a> {
           P: Payload<Output = Message>
     {
         let mut attempt = 0;
-        while attempt < RETRIES {
+        loop {
             match req.clone().send().await {
                 Ok(message) => return Ok(message),
-                Err(_) => attempt += 1
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= RETRIES {
+                        return Err(format!("Retries exceeded on message: {e}").into())
+                    }
+                }
             }
         }
-        Err("Retries exceeded".into())
     }
 
     async fn send_message(&self, id: ChatId, message: &str) -> Result<Message, Error> {
@@ -732,9 +722,9 @@ impl<'a> ReminderCtx<'a> {
 
     async fn send_message_markdown_markup(&self, id: ChatId, message: &str, keyboard: InlineKeyboardMarkup) -> Result<Message, Error>
     {
-        Ok(Self::wrap_retry(self.bot.send_message(id, escape_service(message))
+        Ok(Self::wrap_retry(self.bot.send_message(id, escape(message))
                             .reply_markup(keyboard)
-                            .parse_mode(ParseMode::MarkdownV2)).await?)
+                            .parse_mode(ParseMode::Html)).await?)
     }
 
     async fn edit_message_reply_markup(&self, chat: ChatId, msg_id: MessageId, ikb: InlineKeyboardMarkup) -> Result<Message, Error> {
@@ -746,7 +736,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn edit_message_text_markdown(&self, chat: ChatId, msg_id: MessageId, new_text: &str) -> Result<Message, Error> {
-        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text).parse_mode(ParseMode::MarkdownV2)).await?)
+        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text).parse_mode(ParseMode::Html)).await?)
     }
 }
 
@@ -993,8 +983,8 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
                     tx.send(Event::Dismiss(message.chat().id, message.id())).await.unwrap();
                 },
                 ["close"] => {
-                    bot.edit_message_text(message.chat().id, message.id(), "_\\*Closed\\*_")
-                        .parse_mode(ParseMode::MarkdownV2).await?;
+                    bot.edit_message_text(message.chat().id, message.id(), italic("*Closed*"))
+                        .parse_mode(ParseMode::Html).await?;
                 },
                 ["dismiss", page, message_id] => if let Ok(page) = page.parse::<u64>() {
                     if let Some(message_id) = message_id.parse::<i32>().map(|x| MessageId(x)).ok() {
