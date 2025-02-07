@@ -747,18 +747,18 @@ async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<Schedule>> {
     Some(diff)
 }
 
-#[derive(Eq, PartialEq, Clone)]
+#[derive(Eq, Ord, Clone, Debug)]
 struct Schedule(usize, String);
 
-impl PartialOrd for Schedule {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+impl PartialEq for Schedule {
+    fn eq(&self, other: &Self) -> bool {
+        self.1.eq(&other.1)
     }
 }
 
-impl Ord for Schedule {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.cmp(&other.0)
+impl PartialOrd for Schedule {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.0.cmp(&other.0))
     }
 }
 
