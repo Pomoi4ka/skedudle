@@ -758,7 +758,8 @@ impl PartialEq for Schedule {
 
 impl PartialOrd for Schedule {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.0.cmp(&other.0))
+        if self.1.eq(&other.1) { Some(std::cmp::Ordering::Equal) }
+        else { Some(self.0.cmp(&other.0) )}
     }
 }
 
