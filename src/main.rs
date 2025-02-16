@@ -2,7 +2,7 @@ use teloxide::{prelude::*, requests::*, types::{
     Chat, BotCommand, InlineKeyboardButton,
     InlineKeyboardMarkup, ParseMode, MessageId,
 }, utils::html::*};
-use std::collections::{BinaryHeap, HashMap, BTreeSet};
+use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use regex::Regex;
@@ -485,7 +485,7 @@ struct ReminderCtx<'a> {
     reminders: BinaryHeap<Reminder>,
     rx: &'a mut Receiver<Event>,
     db: Mutex<Connection>,
-    schedule: BTreeSet<Schedule>,
+    schedule: Vec<String>,
 }
 
 impl<'a> ReminderCtx<'a> {
@@ -509,7 +509,7 @@ impl<'a> ReminderCtx<'a> {
             rx,
             db: db.into(),
             reminders,
-            schedule: BTreeSet::new(),
+            schedule: Vec::new(),
         })
     }
 
@@ -740,38 +740,16 @@ impl<'a> ReminderCtx<'a> {
     }
 }
 
-async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<Schedule>> {
+async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
     let sched = format_schedule(&fetch_schedule().await.ok()?);
-    let diff = sched.difference(&ctx.schedule).map(|x| x.clone()).collect();
+    let diff = sched.iter()
+        .filter(|x| ctx.schedule.iter().all(|y| &y != x))
+        .map(|x| x.clone()).collect::<Vec<_>>();
     ctx.schedule = sched;
     Some(diff)
 }
 
-#[derive(Clone, Debug)]
-struct Schedule(usize, String);
-
-impl Eq for Schedule {}
-
-impl PartialEq for Schedule {
-    fn eq(&self, other: &Self) -> bool {
-        self.1.eq(&other.1)
-    }
-}
-
-impl Ord for Schedule {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap()
-    }
-}
-
-impl PartialOrd for Schedule {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        if self.1.eq(&other.1) { Some(std::cmp::Ordering::Equal) }
-        else { Some(self.0.cmp(&other.0) )}
-    }
-}
-
-fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<Schedule> {
+fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
     sched.iter().enumerate()
         .filter_map(|(y, row)| Some((row.iter().enumerate()
              .filter_map(|(x, col)| col.find("11А").map(|_| x))
@@ -797,20 +775,18 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> BTreeSet<Schedule> {
             }
             rows[0..rows.len()-last_empty_count].join("\n")
         })
-    .enumerate()
-    .map(|(a, b)| Schedule(a, b))
     .collect()
 }
 
-async fn remind_subscribers(sched: &Vec<Schedule>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
     let chats = ctx.db.lock().await
         .prepare("SELECT chat FROM Subscribers")?
         .query_map([], |row| row.get::<usize, i64>(0))?
         .filter_map(|x| x.ok())
         .collect::<Vec<_>>();
     for chat in chats {
-        for s in sched.iter() {
-            ctx.send_message(ChatId(chat), &s.1).await?;
+        for s in sched {
+            ctx.send_message(ChatId(chat), &s).await?;
         }
     }
     Ok(())
@@ -920,7 +896,7 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 },
                 Event::Schedule(chat) => {
                     for s in format_schedule(&fetch_schedule().await?) {
-                        ctx.send_message(chat, &s.1).await?;
+                        ctx.send_message(chat, &s).await?;
                     }
                 },
                 Event::DismissAll(chat) => {
