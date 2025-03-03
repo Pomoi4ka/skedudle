@@ -115,3 +115,28 @@ pub fn timestamp_to_instant(ts: i64) -> Instant {
 pub fn instant_to_timestamp(i: Instant) -> i64 {
     Local::now().timestamp() + ((i - Instant::now()).as_secs() as i64)
 }
+
+pub fn parse_duration(duration: &str) -> Option<Duration> {
+    let mut d = Duration::ZERO;
+    let parts: Vec<_> = duration.split_inclusive(|x: char| !x.is_digit(10)).collect();
+    if parts.is_empty() {
+        return None
+    }
+    for part in parts {
+        let (num, suffix) = part.split_at(part.len() - 1);
+        let num = num.parse();
+        if num.is_err() {
+            return None
+        }
+        let num = num.unwrap();
+        match suffix {
+            "s" => d += Duration::from_secs(num),
+            "m" => d += Duration::from_secs(num * 60),
+            "h" => d += Duration::from_secs(num * 60 * 60),
+            "d" => d += Duration::from_secs(num * 60 * 60 * 24),
+            "w" => d += Duration::from_secs(num * 60 * 60 * 24 * 7),
+            &_ => return None
+        }
+    }
+    Some(d)
+}
