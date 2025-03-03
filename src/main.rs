@@ -14,6 +14,9 @@ use std::str::FromStr;
 mod time;
 use time::*;
 
+mod events;
+use events::*;
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const RETRIES: u32 = 5;
@@ -39,13 +42,7 @@ impl Reminder {
         period: Option<Duration>
     ) -> Self
     {
-        Self {
-            id: 0,
-            chat,
-            message,
-            firetime,
-            period
-        }
+        Self {id: 0, chat, message, firetime, period}
     }
 
     async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) {
@@ -99,30 +96,6 @@ struct Counter {
     count: i64,
 }
 
-enum KeyboardType {
-    ActiveReminders,
-    Reminders,
-    Counters,
-}
-
-#[deny(dead_code)]
-enum Event {
-    Counters(ChatId),
-    CreateCounter(ChatId, Counter),
-    RemoveCounter(ChatId, Vec<String>, bool),
-    RemoveReminder(u64),
-    Remind(Reminder),
-    Reminders(ChatId),
-    ActiveReminders(ChatId),
-    Inc(ChatId, String, bool),
-    Dismiss(ChatId, MessageId),
-    DismissAll(ChatId),
-    ScheduleSubscribe(ChatId),
-    ScheduleUnsubscribe(ChatId),
-    Schedule(ChatId),
-    UpdateKeyboard(KeyboardType, MessageId, ChatId, u64),
-}
-
 impl PartialOrd for Reminder {
     fn partial_cmp(&self, other: &Reminder) -> Option<std::cmp::Ordering> {
         Some(self.firetime.partial_cmp(&other.firetime)?.reverse())
@@ -133,99 +106,6 @@ impl Ord for Reminder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.firetime.cmp(&other.firetime).reverse()
     }
-}
-
-struct EventCtx<'a> {
-    bot: &'a Bot,
-    chat: &'a Chat,
-    tx: &'a Sender<Event>,
-    args: &'a Vec<&'a str>,
-    commands: &'a Commands<'a>
-}
-
-impl<'a> EventCtx<'a> {
-    async fn send_message(&self, message: String) {
-        let _ = ReminderCtx::wrap_retry(self.bot.send_message(self.chat.id, message)).await;
-    }
-}
-
-async fn add_reminder_dur(ctx: EventCtx<'_>, dur: Duration, period: Option<&str>) {
-    let period_dur = if let Some(period) = period {
-        if let Some(period) = parse_duration(&period) {
-            Some(period)
-        } else {
-            ctx.send_message(format!("❌ Invalid duration format: {period}")).await;
-            return;
-        }
-    } else {
-        None
-    };
-    ctx.tx.send(Event::Remind(Reminder::new(
-        ctx.chat.id,
-        ctx.args[2 + 2*(period_dur.is_some() as usize)..].join(" "),
-        Instant::now() + dur,
-        period_dur
-    ))).await.unwrap();
-}
-
-async fn add_reminder_at(ctx: EventCtx<'_>, time: &str, period: Option<&str>) {
-    match Time::from_str(time) {
-        Ok(time) => match time.to_duration_from_now() {
-            Ok(dur) => add_reminder_dur(ctx, dur, period).await,
-            Err(err) => ctx.send_message(format!("⚠ Failed to get duration: {err}")).await,
-        },
-        Err(e) => ctx.send_message(format!("❌ Invalid time format: {time}: {e}")).await,
-    };
-}
-
-async fn add_reminder_after(ctx: EventCtx<'_>, duration: &str, period: Option<&str>) {
-    if let Some(dur) = parse_duration(duration) {
-        add_reminder_dur(ctx, dur, period).await;
-    } else {
-        ctx.send_message(format!("❌ Invalid duration format: {duration}")).await;
-    }
-}
-
-async fn remind(ctx: EventCtx<'_>) {
-    match ctx.args[..] {
-        ["after", duration, "every", period, ..] => add_reminder_after(ctx, duration, Some(period)).await,
-        ["after", duration, ..]                  => add_reminder_after(ctx, duration, None).await,
-        ["at", time, "every", period, ..]        => add_reminder_at(ctx, time, Some(period)).await,
-        ["at", time, ..]                         => add_reminder_at(ctx, time, None).await,
-        [inv, ..] => ctx.send_message(format!("❌ Invalid syntax: {inv}")).await,
-        [] => ctx.send_message("⚠ Event syntax: at <time> <message> | after <duration> <message>".to_string()).await,
-    }
-}
-
-async fn new_counter(ctx: EventCtx<'_>) {
-    match ctx.args[..] {
-        [name] |
-        [name, ..] =>
-            ctx.tx.send(
-                Event::CreateCounter(
-                    ctx.chat.id,
-                    Counter {
-                        name: name.to_string(),
-                        description: ctx.args[1..].join(" "),
-                        count: 0
-                    })
-            ).await.unwrap(),
-        [] => {
-            let _ = ctx.send_message("⚠ Counter should have at least name".to_string()).await;
-        },
-    };
-}
-
-async fn list_counters(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::Counters(ctx.chat.id)).await.unwrap();
-}
-
-async fn schedule_subscribe(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::ScheduleSubscribe(ctx.chat.id)).await.unwrap();
-}
-
-async fn schedule_unsubscribe(ctx: EventCtx<'_>) {
-    ctx.tx.send(Event::ScheduleUnsubscribe(ctx.chat.id)).await.unwrap();
 }
 
 #[deny(dead_code)]
@@ -267,73 +147,8 @@ impl Commands<'_> {
     }
 }
 
-async fn send_start(ctx: EventCtx<'_>) {
-    let mut cmds = Vec::from_iter(&ctx.commands.commands);
-    cmds.sort_by_key(|x| x.0);
-    let _ = ReminderCtx::wrap_retry
-        (ctx.bot.send_message
-         (ctx.chat.id,
-          cmds.iter().fold(String::new(), |mut s, command| {
-              s.push_str(&format!("{}\n   - {}\n", command.0, command.1.1));
-              s
-          }))).await;
-}
-
-impl CommandEnums {
-    async fn run(&self, ctx: EventCtx<'_>) {
-        match self {
-            Self::Start               => send_start(ctx).await,
-            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
-            Self::Remind              => remind(ctx).await,
-            Self::NewCounter          => new_counter(ctx).await,
-            Self::Counters            => list_counters(ctx).await,
-            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.chat.id)).await.unwrap(),
-            Self::RemoveCounter       => ctx.tx.send(
-                Event::RemoveCounter(ctx.chat.id, ctx.args.iter()
-                                     .map(|x| x.to_string()).collect(),
-                                     true)).await.unwrap(),
-            Self::ScheduleSubscribe   => schedule_subscribe(ctx).await,
-            Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
-            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await.unwrap(),
-            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await.unwrap(),
-        }
-    }
-}
-
 struct Commands<'a> {
     commands: HashMap<&'a str, (CommandEnums, &'a str)>,
-}
-
-async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
-    let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
-    let command = iter.next().ok_or("Empty command")?;
-    let args: Vec<_> = iter.collect();
-
-    let command_ctx = EventCtx {
-        bot: &bot,
-        chat: &chat,
-        tx: &tx,
-        args: &args,
-        commands: &commands,
-    };
-    match command.chars().next() {
-        Some('/') => {
-            if let Some(command) = commands.commands.get(command.split("@").next().unwrap()) {
-                command.0.run(command_ctx).await;
-            } else {
-                command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
-            }
-        },
-        Some('!') => tx.send(Event::Inc(chat.id, command[1..].to_string(), true)).await.unwrap(),
-        Some(unknown) => {
-            if chat.is_private() {
-                command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await;
-            }
-        },
-        None => panic!("Should never happen"),
-    }
-
-    Ok(())
 }
 
 async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
@@ -613,49 +428,6 @@ async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
     Some(diff)
 }
 
-fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
-    sched.iter().enumerate()
-        .filter_map(|(y, row)| Some((row.iter().enumerate()
-             .filter_map(|(x, col)| col.find("11А").map(|_| x))
-             .next()? as i32, y as i32)))
-        .map(|(x, y)| {
-            let col = x as usize;
-            let get_col = |col: usize| sched.iter().skip(y as usize)
-                .filter_map(|row| row.iter().enumerate().filter(|(i, _)| *i == col)
-                            .map(|(_, c)| c).next())
-                .collect::<Vec<_>>();
-
-            let mut last_empty_count = 0;
-            let mut rows = vec![];
-            for (n, subj) in get_col(0).iter()
-                .take_while(|x| x.chars().all(|x| x.is_digit(10)))
-                .zip(get_col(col)).skip(1) {
-                if n.is_empty() { break; }
-                match subj.as_str() {
-                    "" => last_empty_count += 1,
-                    _ => last_empty_count = 0,
-                }
-                rows.push(format!("{n}: {subj}"))
-            }
-            rows[0..rows.len()-last_empty_count].join("\n")
-        })
-    .collect()
-}
-
-async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
-    let chats = ctx.db.lock().await
-        .prepare("SELECT chat FROM Subscribers")?
-        .query_map([], |row| row.get::<usize, i64>(0))?
-        .filter_map(|x| x.ok())
-        .collect::<Vec<_>>();
-    for chat in chats {
-        for s in sched {
-            ctx.send_message(ChatId(chat), &s).await?;
-        }
-    }
-    Ok(())
-}
-
 async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
     tokio::select! {
         _ = sleep(Duration::from_secs(10*60)) => {
@@ -668,156 +440,9 @@ async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
                 reminder.remind(ctx).await;
             }
         },
-        Some(resp) = ctx.rx.recv() => {
-            match resp {
-                Event::RemoveReminder(id) => {
-                    ctx.reminders.retain(|x| x.id != id);
-                    ctx.db.lock().await
-                        .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
-                },
-                Event::Reminders(chat) => {
-                    let answer = if ctx.reminders.iter().filter(|x| x.chat == chat).count() > 0 {
-                        "📄 Reminders:\n"
-                    } else {
-                        "No reminders is set"
-                    };
-                    ctx.send_message_markdown_markup(chat, answer, ctx.get_keyboard(chat, 1, KeyboardType::Reminders).await).await?;
-                },
-                Event::Inc(chat, name, log) => {
-                    let val = ctx.increment_counter(chat, &name).await;
-                    if log {
-                        ctx.send_message(chat, &match val {
-                            Ok(count) => format!("{}", count),
-                            Err(_) => format!("❌ No such counter {name}"),
-                        }).await?;
-                    }
-                },
-                Event::CreateCounter(chatid, counter) => {
-                    match ctx.register_new_counter(chatid, counter).await {
-                        Ok(_) => ctx.send_message(chatid, "✅ Counter added."),
-                        Err(_) => ctx.send_message(chatid, "❌ Such counter already exists."),
-                    }.await?;
-                },
-                Event::Remind(mut reminder) => {
-                    ctx.send_message(reminder.chat, "✅ Reminder added.").await?;
-                    ctx.db.lock().await
-                        .query_row("INSERT INTO Reminders (chat, firetime, period, message) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-                                   params![reminder.chat.0, instant_to_timestamp(reminder.firetime),
-                                           reminder.period.map(|x| x.as_secs()),
-                                           match reminder.message.as_str() {
-                                               "" => None,
-                                               _ => Some(reminder.message.as_str()),
-                                           }], |row| row.get(0)).map(|x: u64| reminder.id = x)?;
-                    ctx.reminders.push(reminder);
-                },
-                Event::Counters(chat) => {
-                    ctx.send_message_markdown_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
-                },
-                Event::ActiveReminders(chat) => {
-                    let mut answer = String::new();
-
-                    answer.push_str(if ctx.get_active_reminders_count(chat).await? > 0 {
-                        "📄 Active reminders:\n"
-                    } else {
-                        "No active reminders"
-                    });
-                    ctx.send_message_markdown_markup(chat, &answer, ctx.get_keyboard(chat, 1, KeyboardType::ActiveReminders).await).await?;
-                },
-                Event::RemoveCounter(chat, names, log) => {
-                    let mut failed = vec![];
-                    for name in names {
-                        if ctx.delete_counter(chat, &name).await.is_err() {
-                            failed.push(name);
-                        }
-                    }
-                    if log {
-                        ctx.send_message(chat, &match failed[..] {
-                            [] => "✅ Counters removed.".to_string(),
-                            [..] => format!("❌ Counters `{}` weren't found.", failed.join(", ")),
-                        }).await?;
-                    }
-                },
-                Event::Dismiss(chat, message_id) => {
-                    ctx.dismiss_message(chat, message_id).await?;
-                },
-                Event::ScheduleSubscribe(chat) => {
-                    let msg = match ctx.db.lock().await
-                        .query_row("INSERT OR IGNORE INTO Subscribers VALUES (?1) RETURNING chat",
-                                   params![chat.0], |row| row.get::<usize, u64>(0)) {
-                            Ok(_) => "Subscribed",
-                            Err(_) => "Already subscribed",
-                        };
-                     ctx.send_message(chat, msg).await?;
-                },
-                Event::ScheduleUnsubscribe(chat) => {
-                    let msg = match ctx.db.lock().await
-                        .query_row("DELETE FROM Subscribers WHERE chat = ?1 RETURNING chat",
-                                   params![chat.0], |row| row.get::<usize, u64>(0)) {
-                            Ok(_) => "Unsubscribed",
-                            Err(_) => "Not subscribed",
-                        };
-                     ctx.send_message(chat, msg).await?;
-                },
-                Event::Schedule(chat) => {
-                    for s in format_schedule(&fetch_schedule().await?) {
-                        ctx.send_message(chat, &s).await?;
-                    }
-                },
-                Event::DismissAll(chat) => {
-                    let active: Vec<(i64, i32)> = ctx.db.lock().await
-                        .prepare("SELECT chat, message_id FROM ActiveReminders WHERE chat = ?1")?
-                        .query_map(params![chat.0], |row| Ok((row.get(0)?, row.get(1)?)))?
-                        .filter_map(|x| x.ok())
-                        .collect();
-                    for &(chat, message) in &active {
-                        ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
-                    }
-                    ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
-                },
-                Event::UpdateKeyboard(kbt, msg_id, chat_id, updt) => {
-                    ctx.update_keyboard(kbt, msg_id, chat_id, updt).await?;
-                },
-            }
-        }
+        Some(resp) = ctx.rx.recv() => handle_event(ctx, resp).await?,
     }
     Ok(())
-}
-
-async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
-    let content = reqwest::get("https://docs.google.com/spreadsheets/d/171mznnHQQcnYOxlzmxjoQAstAAvn0438d6j3fbspgGY/edit")
-        .await?
-        .text()
-        .await?;
-    let page = Html::parse_document(&content);
-    let table_elem = page.select(&Selector::parse("table").unwrap())
-        .next().ok_or("No element table")?;
-    let mut table = vec![];
-    let mut spans = HashMap::new();
-    for (y, row) in table_elem.select(&Selector::parse("tr").unwrap()).enumerate() {
-        let mut x = 0;
-        let mut cols = vec![];
-        for col in row.select(&Selector::parse("td").unwrap()) {
-            let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
-            let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
-            if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
-                (y+1..rowspan+y).for_each(|y| {
-                    spans.insert((y, x), (colspan, text.clone()));
-                });
-            }
-
-            (0..colspan).for_each(|_| cols.push(text.clone()));
-            x += colspan;
-            if let Some((colspan, text)) = spans.remove(&(y, x)) {
-                (0..colspan).for_each(|_| cols.push(text.clone()));
-                x += colspan;
-            }
-        }
-        if cols.iter().any(|col| !col.is_empty()) {
-            table.push(cols);
-        }
-    }
-
-    Ok(table)
 }
 
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
@@ -866,6 +491,139 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
         }
     }
     Ok(())
+}
+
+impl CommandEnums {
+    async fn run(&self, ctx: EventCtx<'_>) {
+        match self {
+            Self::Start               => send_start(ctx).await,
+            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
+            Self::Remind              => remind(ctx).await,
+            Self::NewCounter          => new_counter(ctx).await,
+            Self::Counters            => list_counters(ctx).await,
+            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.chat.id)).await.unwrap(),
+            Self::RemoveCounter       => ctx.tx.send(
+                Event::RemoveCounter(ctx.chat.id, ctx.args.iter()
+                                     .map(|x| x.to_string()).collect(),
+                                     true)).await.unwrap(),
+            Self::ScheduleSubscribe   => schedule_subscribe(ctx).await,
+            Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
+            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await.unwrap(),
+            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await.unwrap(),
+        }
+    }
+}
+
+async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
+    let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
+    let command = iter.next().ok_or("Empty command")?;
+    let args: Vec<_> = iter.collect();
+
+    let command_ctx = EventCtx {
+        bot: &bot,
+        chat: &chat,
+        tx: &tx,
+        args: &args,
+        commands: &commands,
+    };
+    match command.chars().next() {
+        Some('/') => {
+            if let Some(command) = commands.commands.get(command.split("@").next().unwrap()) {
+                command.0.run(command_ctx).await;
+            } else {
+                command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
+            }
+        },
+        Some('!') => tx.send(Event::Inc(chat.id, command[1..].to_string(), true)).await.unwrap(),
+        Some(unknown) => {
+            if chat.is_private() {
+                command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await;
+            }
+        },
+        None => panic!("Should never happen"),
+    }
+
+    Ok(())
+}
+
+fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
+    sched.iter().enumerate()
+        .filter_map(|(y, row)| Some((row.iter().enumerate()
+             .filter_map(|(x, col)| col.find("11А").map(|_| x))
+             .next()? as i32, y as i32)))
+        .map(|(x, y)| {
+            let col = x as usize;
+            let get_col = |col: usize| sched.iter().skip(y as usize)
+                .filter_map(|row| row.iter().enumerate().filter(|(i, _)| *i == col)
+                            .map(|(_, c)| c).next())
+                .collect::<Vec<_>>();
+
+            let mut last_empty_count = 0;
+            let mut rows = vec![];
+            for (n, subj) in get_col(0).iter()
+                .take_while(|x| x.chars().all(|x| x.is_digit(10)))
+                .zip(get_col(col)).skip(1) {
+                if n.is_empty() { break; }
+                match subj.as_str() {
+                    "" => last_empty_count += 1,
+                    _ => last_empty_count = 0,
+                }
+                rows.push(format!("{n}: {subj}"))
+            }
+            rows[0..rows.len()-last_empty_count].join("\n")
+        })
+    .collect()
+}
+
+async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+    let chats = ctx.db.lock().await
+        .prepare("SELECT chat FROM Subscribers")?
+        .query_map([], |row| row.get::<usize, i64>(0))?
+        .filter_map(|x| x.ok())
+        .collect::<Vec<_>>();
+    for chat in chats {
+        for s in sched {
+            ctx.send_message(ChatId(chat), &s).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
+    let content = reqwest::get("https://docs.google.com/spreadsheets/d/171mznnHQQcnYOxlzmxjoQAstAAvn0438d6j3fbspgGY/edit")
+        .await?
+        .text()
+        .await?;
+    let page = Html::parse_document(&content);
+    let table_elem = page.select(&Selector::parse("table").unwrap())
+        .next().ok_or("No element table")?;
+    let mut table = vec![];
+    let mut spans = HashMap::new();
+    for (y, row) in table_elem.select(&Selector::parse("tr").unwrap()).enumerate() {
+        let mut x = 0;
+        let mut cols = vec![];
+        for col in row.select(&Selector::parse("td").unwrap()) {
+            let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
+            let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
+            if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
+                (y+1..rowspan+y).for_each(|y| {
+                    spans.insert((y, x), (colspan, text.clone()));
+                });
+            }
+
+            (0..colspan).for_each(|_| cols.push(text.clone()));
+            x += colspan;
+            if let Some((colspan, text)) = spans.remove(&(y, x)) {
+                (0..colspan).for_each(|_| cols.push(text.clone()));
+                x += colspan;
+            }
+        }
+        if cols.iter().any(|col| !col.is_empty()) {
+            table.push(cols);
+        }
+    }
+
+    Ok(table)
 }
 
 fn init_db(p: &str) -> Result<Connection, Box<dyn std::error::Error>> {
