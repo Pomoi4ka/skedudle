@@ -142,7 +142,7 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
             } else {
                 "No reminders is set"
             };
-            ctx.send_message_markdown_markup(chat, answer, ctx.get_keyboard(chat, 1, KeyboardType::Reminders).await).await?;
+            ctx.send_message_html_markup(chat, answer, ctx.get_keyboard(chat, 1, KeyboardType::Reminders).await).await?;
         },
         Event::Inc(chat, name, log) => {
             let val = ctx.increment_counter(chat, &name).await;
@@ -172,7 +172,7 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
             ctx.reminders.push(reminder);
         },
         Event::Counters(chat) => {
-            ctx.send_message_markdown_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
+            ctx.send_message_html_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
         },
         Event::ActiveReminders(chat) => {
             let mut answer = String::new();
@@ -182,7 +182,7 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
             } else {
                 "No active reminders"
             });
-            ctx.send_message_markdown_markup(chat, &answer, ctx.get_keyboard(chat, 1, KeyboardType::ActiveReminders).await).await?;
+            ctx.send_message_html_markup(chat, &answer, ctx.get_keyboard(chat, 1, KeyboardType::ActiveReminders).await).await?;
         },
         Event::RemoveCounter(chat, names, log) => {
             let mut failed = vec![];
