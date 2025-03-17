@@ -32,15 +32,20 @@ impl Time {
         };
 
         let dt = local_time_constr(year, month, day, self.hour, self.minute, second)?;
-        let mut dt = (dt - Local::now()).num_seconds();
-        if dt < 0 {
+        let dt = (dt - Local::now()).num_seconds();
+        let dt = if dt < 0 {
+            let yr_plus_one = local_time_constr(year + 1, month, day, self.hour, self.minute, second)?;
             if self.day.is_none() {
-                dt += 3600*24;
+                dt + 3600*24
+            } else if self.month.is_none() {
+                (local_time_constr(year, month + 1, day, self.hour, self.minute, second)
+                        .unwrap_or(yr_plus_one) - Local::now()).num_seconds()
             } else {
-                dt = (local_time_constr(year + 1, month, day, self.hour, self.minute, second)?
-                       - Local::now()).num_seconds();
+                (yr_plus_one - Local::now()).num_seconds()
             }
-        }
+        } else {
+            dt
+        };
         if dt < 0 {
             Err("Negative duration")
         } else {
