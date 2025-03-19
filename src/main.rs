@@ -235,30 +235,36 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
     let page = Html::parse_document(&content);
     let table_elem = page.select(&Selector::parse("table").unwrap())
         .next().ok_or("No element table")?;
-    let mut table = vec![];
-    let mut spans = HashMap::new();
-    for (y, row) in table_elem.select(&Selector::parse("tr").unwrap()).enumerate() {
-        let mut x = 0;
+    let mut spantable = vec![];
+    for row in table_elem.select(&Selector::parse("tr").unwrap()) {
         let mut cols = vec![];
         for col in row.select(&Selector::parse("td").unwrap()) {
             let text = col.text().map(|x| x.to_string()).collect::<Vec<_>>().join("");
             let colspan = col.attr("colspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
-            if let Some(Some(rowspan)) = col.attr("rowspan").map(|x| x.parse::<usize>().ok()) {
-                (y+1..rowspan+y).for_each(|y| {
-                    spans.insert((y, x), (colspan, text.clone()));
-                });
-            }
+            let rowspan = col.attr("rowspan").map(|x| x.parse::<usize>().unwrap_or(1)).unwrap_or(1);
+            cols.push((colspan, rowspan, text));
+        }
+        spantable.push(cols);
+    }
 
-            (0..colspan).for_each(|_| cols.push(text.clone()));
-            x += colspan;
-            if let Some((colspan, text)) = spans.remove(&(y, x)) {
-                (0..colspan).for_each(|_| cols.push(text.clone()));
-                x += colspan;
+    let mut table = vec![];
+    let mut spans = HashMap::new();
+
+    for (y, row) in spantable.iter().enumerate() {
+        let mut x = 0;
+        let mut cols = vec![];
+        for (w, h, text) in row {
+            (y..y + *h).for_each(|y| {spans.insert((x, y), (w, text));});
+            while let Some((w, text)) = spans.remove(&(x, y)) {
+                x += w;
+                (0..*w).for_each(|_| cols.push(text.clone()));
             }
         }
-        if cols.iter().any(|col| !col.is_empty()) {
-            table.push(cols);
-        }
+        table.push(cols);
+    }
+
+    if !spans.is_empty() {
+        eprintln!("Table looks incorrect: some of the spans are not aligned");
     }
 
     Ok(table)
