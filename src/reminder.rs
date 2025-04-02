@@ -34,7 +34,7 @@ impl Reminder {
         };
         let message = match self.message.as_str() {
             "" => &italic("*no message*"),
-            _ => &self.message
+            _ => &escape(&self.message)
         };
         let message = ctx.send_message_html_markup(
             self.chat, message, dismiss_button).await;
@@ -329,7 +329,7 @@ impl<'a> ReminderCtx<'a> {
 
     pub async fn send_message_html_markup(&self, id: ChatId, message: &str, keyboard: InlineKeyboardMarkup) -> Result<Message, Error>
     {
-        Ok(Self::wrap_retry(self.bot.send_message(id, escape(message))
+        Ok(Self::wrap_retry(self.bot.send_message(id, message)
                             .reply_markup(keyboard)
                             .parse_mode(ParseMode::Html)).await?)
     }
