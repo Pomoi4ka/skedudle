@@ -259,7 +259,7 @@ impl<'a> ReminderCtx<'a> {
             (&format!("{page} | {}", total_pages), placeholder),
             if page < total_pages {("→", &format!("{}:{}", page_name, page + 1))} else {("×", placeholder)}];
         let buttons: Vec<_> = buttons.iter()
-            .map(|x| x.clone())
+            .cloned()
             .chain(vec![controls.iter()
                 .map(|&x| InlineKeyboardButton::callback(x.0.to_owned(), x.1.to_owned()))
                 .collect::<Vec<_>>()])

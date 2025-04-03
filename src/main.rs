@@ -78,7 +78,8 @@ async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
     let sched = format_schedule(&fetch_schedule().await.ok()?);
     let diff = sched.iter()
         .filter(|x| ctx.schedule.iter().all(|y| &y != x))
-        .map(|x| x.clone()).collect::<Vec<_>>();
+        .cloned()
+        .collect::<Vec<_>>();
     ctx.schedule = sched;
     Some(diff)
 }
