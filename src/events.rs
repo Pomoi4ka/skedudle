@@ -4,6 +4,25 @@ pub enum KeyboardType {
     ActiveReminders,
     Reminders,
     Counters,
+    Counter
+}
+
+pub enum KeyboardUpdate<'a> {
+    ActiveReminders(u64),
+    Reminders(u64),
+    Counters(u64),
+    Counter(&'a str, u64)
+}
+
+impl KeyboardUpdate<'_> {
+    pub fn typ(&self) -> KeyboardType {
+        match self {
+            Self::ActiveReminders(_) => KeyboardType::ActiveReminders,
+            Self::Reminders(_) => KeyboardType::Reminders,
+            Self::Counters(_) => KeyboardType::Counters,
+            Self::Counter(_, _) => KeyboardType::Counter,
+        }
+    }
 }
 
 #[deny(dead_code)]

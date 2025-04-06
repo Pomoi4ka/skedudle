@@ -158,14 +158,15 @@ impl<'a> ReminderCtx<'a> {
 
     pub async fn update_keyboard
         (&self,
-         kbt: KeyboardType,
          msg_id: MessageId,
          chat_id: ChatId,
-         page: u64
+         update: KeyboardUpdate<'_>,
         ) -> Result<(), Error>
     {
-        match kbt {
-            KeyboardType::ActiveReminders => {
+        use KeyboardUpdate::*;
+        let kbt = update.typ();
+        match update {
+            ActiveReminders(page) => {
                 if self.get_active_reminders_count(chat_id).await? > 0 {
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await).await?;
@@ -173,7 +174,7 @@ impl<'a> ReminderCtx<'a> {
                     self.edit_message_text(chat_id, msg_id, "No active reminders").await?;
                 }
             },
-            KeyboardType::Counters => {
+            Counters(page) => {
                 if self.get_counter_count(chat_id).await? > 0 {
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
@@ -182,7 +183,7 @@ impl<'a> ReminderCtx<'a> {
                     self.edit_message_text(chat_id, msg_id, "No counters").await?;
                 }
             },
-            KeyboardType::Reminders => {
+            Reminders(page) => {
                 if self.reminders.iter().filter(|x| x.chat == chat_id).count() > 0 {
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
@@ -190,6 +191,23 @@ impl<'a> ReminderCtx<'a> {
                 } else {
                     self.edit_message_text(chat_id, msg_id, "No reminders").await?;
                 }
+            },
+            Counter(name, page) => {
+                let (val, desc) = self.get_counter(chat_id, name).await?;
+                let message = format!("Counter: {name}\nValue: {val}\nDescription: {}", desc.unwrap_or(italic("*no description*")));
+                let buttons = vec![
+                    vec![
+                        ("Increment".to_owned(), json!({"action": "increment_counter", "name": name, "page": page, "from_menu": true})),
+                        ("Decrement".to_owned(), json!({"action": "decrement_counter", "name": name, "page": page, "from_menu": true})),
+                        ("Reset".to_owned(), json!({"action": "reset_counter", "name": name, "page": page, "from_menu": true})),
+                        ("Delete".to_owned(), json!({"action": "remove_counter", "name": name, "page": page, "from_menu": true})),
+                    ],
+                    vec![
+                        ("Back".to_owned(), json!({"action": "change_page", "page": page, "page_name": "page_counters", "from_menu": true})),
+                        ("Close".to_owned(), json!({"action": "close"}))
+                    ]
+                ];
+                self.edit_message_text_html_reply_markup(chat_id, msg_id, &message, buttons).await?;
             },
         }
         Ok(())
@@ -277,12 +295,13 @@ impl<'a> ReminderCtx<'a> {
                  self.get_counters(page, chat).await.map(
                      |counters| counters.iter()
                          .map(|(name, count)| vec![
-                             (format!("{name}"), json!({"action": "counter_cntl", "name": name})),
+                             (format!("{name}"), json!({"action": "counter_cntl", "name": name, "page": page})),
                              (format!("{count}"), json!({"action": "increment_counter", "name": name, "page": page})),
                              ("❌".to_owned(), json!({"action": "remove_counter", "name": name, "page": page})),
                          ]).collect()
                  ).unwrap_or(vec![]), "page_counters")
-            }
+            },
+            KeyboardType::Counter => (0, vec![vec![]], ""),
         };
 
         let controls = vec![
@@ -303,11 +322,14 @@ impl<'a> ReminderCtx<'a> {
         let value: Value = serde_json::from_str(&handle)?;
         let action = &value["action"];
 
-        #[derive(Deserialize)]
+        use KeyboardUpdate::*;
+
+        #[derive(Deserialize, Debug)]
         struct CounterAction<'a> {
             #[serde(borrow)]
             name: Cow<'a, str>,
-            page: u64
+            page: Option<u64>,
+            from_menu: Option<bool>
         }
 
         match action {
@@ -324,7 +346,7 @@ impl<'a> ReminderCtx<'a> {
                 self.reminders.retain(|x| x.id != id);
                 self.db.lock().await
                     .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
-                self.update_keyboard(KeyboardType::Reminders, message_id, chat_id, page).await?;
+                self.update_keyboard(message_id, chat_id, Reminders(page)).await?;
             },
             Value::String(val) if val.as_str() == "dismiss" => {
                 #[derive(Deserialize)]
@@ -336,22 +358,50 @@ impl<'a> ReminderCtx<'a> {
                     Ok(Dismiss{message_id: reminder_id, page}) => {
                         let reminder_id = MessageId(reminder_id);
                         self.dismiss_message(chat_id, reminder_id).await?;
-                        self.update_keyboard(KeyboardType::ActiveReminders, message_id, chat_id, page).await?;
+                        self.update_keyboard(message_id, chat_id, ActiveReminders(page)).await?;
                     },
                     Err(_) => self.dismiss_message(chat_id, message_id).await?
                 }
             },
-            Value::String(val) if val.as_str() == "increment_counter" => {
-                let CounterAction{name, page} = CounterAction::deserialize(value)?;
-                let _ = self.increment_counter(chat_id, &name).await;
-                self.update_keyboard(KeyboardType::Counters, message_id, chat_id, page).await?;
+            Value::String(val) if val.as_str() == "counter_cntl" => {
+                if let CounterAction{name, page: Some(page), ..} = CounterAction::deserialize(value)? {
+                    self.update_keyboard(message_id, chat_id, Counter(&name, page)).await?;
+                }
+            },
+            Value::String(val)
+                if match val.as_str() {
+                    "increment_counter" => true,
+                    "decrement_counter" => true,
+                    "reset_counter" => true,
+                    _ => false
+                } =>
+            {
+                let CounterAction{name, page, from_menu} = CounterAction::deserialize(&value)?;
+                let _ = match val.as_str() {
+                    "increment_counter" => self.increment_counter(chat_id, &name).await,
+                    "decrement_counter" => self.decrement_counter(chat_id, &name).await,
+                    "reset_counter" => self.reset_counter(chat_id, &name).await,
+                    _ => unreachable!()
+                };
+                if let Some(page) = page {
+                    if Some(true) == from_menu {
+                        self.update_keyboard(message_id, chat_id, Counter(&name, page))
+                    } else {
+                        self.update_keyboard(message_id, chat_id, Counters(page))
+                    }.await?;
+                }
             },
             Value::String(val) if val.as_str() == "remove_counter" => {
-                let CounterAction{name, page} = CounterAction::deserialize(value)?;
+                let CounterAction{name, page, from_menu} = CounterAction::deserialize(value)?;
                 if self.delete_counter(chat_id, &name).await.is_err() {
                     self.send_message(chat_id, "Failed to delete counter").await?;
                 }
-                self.update_keyboard(KeyboardType::Counters, message_id, chat_id, page).await?;
+                if let Some(page) = page {
+                    if Some(true) == from_menu {
+                        self.edit_message_text(chat_id, message_id, "📄 Counters: ").await?;
+                    }
+                    self.update_keyboard(message_id, chat_id, Counters(page)).await?;
+                }
             },
             Value::String(val) if val.as_str() == "change_page" => {
                 #[derive(Deserialize)]
@@ -361,14 +411,14 @@ impl<'a> ReminderCtx<'a> {
                     page_name: Cow<'a, str>,
                 }
                 let ChangePage{page_name, page} = ChangePage::deserialize(value)?;
-                let keyboard = match &*page_name {
-                    "page_reminders" => Some(KeyboardType::Reminders),
-                    "page_active" => Some(KeyboardType::ActiveReminders),
-                    "page_counters" => Some(KeyboardType::Counters),
+                let update = match &*page_name {
+                    "page_reminders" => Some(Reminders(page)),
+                    "page_active" => Some(ActiveReminders(page)),
+                    "page_counters" => Some(Counters(page)),
                     _ => None,
                 };
-                if let Some(keyboard) = keyboard {
-                    self.update_keyboard(keyboard, message_id, chat_id, page).await?;
+                if let Some(update) = update {
+                    self.update_keyboard(message_id, chat_id, update).await?;
                 }
             },
             _ => {
@@ -429,9 +479,27 @@ impl<'a> ReminderCtx<'a> {
         Ok(Self::wrap_retry(self.bot.send_message(id, message)).await?)
     }
 
+    pub async fn get_counter(&self, chat: ChatId, name: &str) -> Result<(i64, Option<String>), Error> {
+        Ok(self.db.lock().await
+            .query_row("SELECT count, description FROM Counters WHERE chat = ?1 AND name = ?2",
+                       params![chat.0, name], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
     pub async fn increment_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
         Ok(self.db.lock().await
             .query_row("UPDATE Counters SET count = count + 1 WHERE chat = ?1 AND name = ?2 RETURNING count",
+                       params![chat.0, name], |row| row.get(0))?)
+    }
+
+    pub async fn decrement_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
+        Ok(self.db.lock().await
+            .query_row("UPDATE Counters SET count = count - 1 WHERE chat = ?1 AND name = ?2 RETURNING count",
+                       params![chat.0, name], |row| row.get(0))?)
+    }
+
+    pub async fn reset_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
+        Ok(self.db.lock().await
+            .query_row("UPDATE Counters SET count = 0 WHERE chat = ?1 AND name = ?2 RETURNING count",
                        params![chat.0, name], |row| row.get(0))?)
     }
 
@@ -463,14 +531,20 @@ impl<'a> ReminderCtx<'a> {
         Ok(())
     }
 
-    async fn button_cleanup(&self, chat: ChatId, msg_id: MessageId) -> Result<(), Error> {
-        let db = self.db.lock().await;
-        db.execute("
+    fn button_cleanup_tx(tx: &Transaction<'_>, chat: ChatId, msg_id: MessageId) -> Result<(), Error> {
+        tx.db.execute("
 DELETE FROM ButtonHandlers WHERE id IN (
     SELECT handler_id
     FROM MessageButtons
     WHERE chat = ?1 AND message_id = ?2)", params![chat.0, msg_id.0])?;
-        db.execute("DELETE FROM MessageButtons WHERE chat = ?1 AND message_id = ?2", params![chat.0, msg_id.0])?;
+        tx.db.execute("DELETE FROM MessageButtons WHERE chat = ?1 AND message_id = ?2", params![chat.0, msg_id.0])?;
+        Ok(())
+    }
+
+    async fn button_cleanup(&self, chat: ChatId, msg_id: MessageId) -> Result<(), Error> {
+        let tx = Transaction::new(&self).await?;
+        Self::button_cleanup_tx(&tx, chat, msg_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -489,26 +563,38 @@ DELETE FROM ButtonHandlers WHERE id IN (
     }
 
     async fn edit_message_reply_markup(&self, chat: ChatId, msg_id: MessageId, keyboard: Vec<Vec<(String, Value)>>) -> Result<Message, Error> {
-        self.button_cleanup(chat, msg_id).await?;
-
         let tx = Transaction::new(&self).await?;
-
         let (ids, keyboard) = Self::button_prelude(&tx, keyboard)?;
         let message = Self::wrap_retry(self.bot.edit_message_reply_markup(chat, msg_id).reply_markup(keyboard)).await?;
+        Self::button_cleanup_tx(&tx, chat, message.id)?;
+        Self::button_epilogue(&tx, ids, chat, &message)?;
+        tx.commit()?;
+        Ok(message)
+    }
 
+    async fn edit_message_text_html_reply_markup(&self, chat: ChatId, msg_id: MessageId, text: &str, keyboard: Vec<Vec<(String, Value)>>) -> Result<Message, Error> {
+        let tx = Transaction::new(&self).await?;
+        let (ids, keyboard) = Self::button_prelude(&tx, keyboard)?;
+
+        let message = Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, text)
+                                       .parse_mode(ParseMode::Html)
+                                       .reply_markup(keyboard)).await?;
+        Self::button_cleanup_tx(&tx, chat, message.id)?;
         Self::button_epilogue(&tx, ids, chat, &message)?;
         tx.commit()?;
         Ok(message)
     }
 
     async fn edit_message_text(&self, chat: ChatId, msg_id: MessageId, new_text: &str) -> Result<Message, Error> {
+        let message = Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text)).await?;
         self.button_cleanup(chat, msg_id).await?;
-        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text)).await?)
+        Ok(message)
     }
 
     async fn edit_message_text_html(&self, chat: ChatId, msg_id: MessageId, new_text: &str) -> Result<Message, Error> {
+        let message = Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text).parse_mode(ParseMode::Html)).await?;
         self.button_cleanup(chat, msg_id).await?;
-        Ok(Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, new_text).parse_mode(ParseMode::Html)).await?)
+        Ok(message)
     }
 }
 
