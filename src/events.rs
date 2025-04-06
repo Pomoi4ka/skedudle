@@ -11,17 +11,15 @@ pub enum Event {
     Counters(ChatId),
     CreateCounter(ChatId, Counter),
     RemoveCounter(ChatId, Vec<String>, bool),
-    RemoveReminder(u64),
     Remind(Reminder),
     Reminders(ChatId),
     ActiveReminders(ChatId),
     Inc(ChatId, String, bool),
-    Dismiss(ChatId, MessageId),
     DismissAll(ChatId),
     ScheduleSubscribe(ChatId),
     ScheduleUnsubscribe(ChatId),
     Schedule(ChatId),
-    UpdateKeyboard(KeyboardType, MessageId, ChatId, u64),
+    Callback(ChatId, MessageId, u64),
 }
 
 pub struct EventCtx<'a> {
@@ -131,10 +129,17 @@ pub async fn send_start(ctx: EventCtx<'_>) {
 
 pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), Error> {
     match resp {
-        Event::RemoveReminder(id) => {
-            ctx.reminders.retain(|x| x.id != id);
-            ctx.db.lock().await
-                .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
+        Event::Callback(chat, message_id, handler) => {
+            let handle = match ctx.db.lock().await
+                .query_row("SELECT handle FROM ButtonHandlers JOIN MessageButtons ON ButtonHandlers.id = MessageButtons.handler_id WHERE ButtonHandlers.id = ?1 AND MessageButtons.chat = ?2 AND MessageButtons.message_id = ?3",
+                           params![handler, chat.0, message_id.0], |row| row.get(0))
+            {
+                Ok(handle) => handle,
+                Err(_) => {
+                    return Err(format!("Button handler by id {handler} does not exists in DB").into())
+                },
+            };
+            ctx.button_click_handle(chat, message_id, handle).await?;
         },
         Event::Reminders(chat) => {
             let answer = if ctx.reminders.iter().filter(|x| x.chat == chat).count() > 0 {
@@ -198,9 +203,6 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
                 }).await?;
             }
         },
-        Event::Dismiss(chat, message_id) => {
-            ctx.dismiss_message(chat, message_id).await?;
-        },
         Event::ScheduleSubscribe(chat) => {
             let msg = match ctx.db.lock().await
                 .query_row("INSERT OR IGNORE INTO Subscribers VALUES (?1) RETURNING chat",
@@ -234,9 +236,6 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
                 ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
             }
             ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
-        },
-        Event::UpdateKeyboard(kbt, msg_id, chat_id, updt) => {
-            ctx.update_keyboard(kbt, msg_id, chat_id, updt).await?;
         },
     }
     Ok(())
