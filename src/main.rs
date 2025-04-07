@@ -145,8 +145,9 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
     let args: Vec<_> = parts.collect();
     let program = message.parse_entities()
         .map(|es| es.iter()
-             .filter(|e| e.kind() == &MessageEntityKind::Pre{
-                 language: Some("rust".to_owned())
+             .filter(|e| match e.kind() {
+                 &MessageEntityKind::Pre{..} => true,
+                 _ => false,
              })
              .map(|e| e.text())
              .next())
@@ -324,6 +325,9 @@ async fn main() {
     let schema = dptree::entry()
         .branch(Update::filter_callback_query().endpoint(callback))
         .branch(Update::filter_message()
+                .filter_map(|update: Update| update.chat().cloned())
+                .branch(Message::filter_text().endpoint(text_message)))
+        .branch(Update::filter_edited_message()
                 .filter_map(|update: Update| update.chat().cloned())
                 .branch(Message::filter_text().endpoint(text_message)));
 
