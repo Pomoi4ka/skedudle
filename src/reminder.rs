@@ -123,8 +123,7 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<(), Error> {
-        self.db.execute("END TRANSACTION", ())?;
+    fn commit(&mut self) -> Result<(), Error> {
         self.commited = true;
         Ok(())
     }
@@ -384,7 +383,6 @@ impl<'a> ReminderCtx<'a> {
         struct Reminder {
             id: u64,
             page: u64,
-            from_menu: Option<bool>
         }
 
         match action {
