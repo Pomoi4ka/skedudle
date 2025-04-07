@@ -45,6 +45,7 @@ pub enum Event {
     ScheduleUnsubscribe(ChatId),
     Schedule(ChatId),
     Callback(ChatId, MessageId, u64),
+    RunUserProgram(ChatId, compiler::Program)
 }
 
 pub struct EventCtx<'a> {
@@ -266,6 +267,9 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
                 ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
             }
             ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
+        },
+        Event::RunUserProgram(chat, program) => {
+
         },
     }
     Ok(())

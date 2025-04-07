@@ -102,6 +102,7 @@ pub struct ReminderCtx<'a> {
     pub rx: &'a mut Receiver<Event>,
     pub db: Mutex<Connection>,
     pub schedule: Vec<String>,
+    pub machines: HashMap<UserId, vm::Machine<'a>>,
 }
 
 // Rusqlite's Transaction<'_> does not implement Send, so
@@ -158,7 +159,9 @@ impl<'a> ReminderCtx<'a> {
             rx,
             db: db.into(),
             reminders,
-            schedule: Vec::new(),
+            schedule: vec![],
+            // TODO: make machines restore their state
+            machines: HashMap::new(),
         })
     }
 

@@ -15,7 +15,9 @@ use std::str::FromStr;
 mod time;
 mod events;
 mod reminder;
-mod compiler;
+mod vm;
+
+use vm::compiler;
 
 use time::*;
 use events::*;
@@ -126,7 +128,9 @@ impl CommandEnums {
                         }
                     };
                     match compiler::Program::compile(HashMap::new(), &program) {
-                        Ok(program) => {},
+                        Ok(program) => {
+                            ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?;
+                        },
                         Err(err) => {
                             ctx.send_message(format!("{err}")).await;
                             return Ok(())
