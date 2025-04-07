@@ -81,7 +81,7 @@ struct Commands<'a> {
     commands: HashMap<&'a str, (CommandEnums, &'a str)>,
 }
 
-async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
+async fn checkout_schedule(ctx: &mut Scheduler<'_>) -> Option<Vec<String>> {
     let sched = format_schedule(&fetch_schedule().await.ok()?);
     let diff = sched.iter()
         .filter(|x| ctx.schedule.iter().all(|y| &y != x))
@@ -214,7 +214,7 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
     .collect()
 }
 
-async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Result<(), Error> {
+async fn remind_subscribers(sched: &Vec<String>, ctx: &Scheduler<'_>) -> Result<(), Error> {
     let chats = ctx.db.lock().await
         .prepare("SELECT chat FROM Subscribers")?
         .query_map([], |row| row.get::<usize, i64>(0))?
@@ -343,7 +343,7 @@ async fn main() {
     {
         let bot = bot.clone();
         tokio::spawn(async move {
-            let mut ctx = match ReminderCtx::new(bot, &mut cmd_rx, db) {
+            let mut ctx = match Scheduler::new(bot, &mut cmd_rx, db) {
                 Err(e) => panic!("Could not create reminder context: {e}"),
                 Ok(ctx) => ctx,
             };

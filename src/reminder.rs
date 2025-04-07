@@ -36,7 +36,7 @@ impl Reminder {
         }
     }
 
-    async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
+    async fn remind(&mut self, ctx: &mut Scheduler<'_>) -> Result<(), Error> {
         let dismiss_button = vec![vec![
             ("Dismiss".into(), json!({"action": "dismiss", "reminder_id": self.id}))
         ]];
@@ -96,7 +96,7 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
     }
 }
 
-pub struct ReminderCtx<'a> {
+pub struct Scheduler<'a> {
     pub bot: Bot,
     pub reminders: BinaryHeap<Reminder>,
     pub rx: &'a mut Receiver<Event>,
@@ -115,7 +115,7 @@ struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
-    async fn new(ctx: &'a ReminderCtx<'_>) -> Result<Self, Error> {
+    async fn new(ctx: &'a Scheduler<'_>) -> Result<Self, Error> {
         let db = ctx.db.lock().await;
         db.execute("BEGIN TRANSACTION", ())?;
         Ok(Self {
@@ -140,7 +140,7 @@ impl Drop for Transaction<'_> {
     }
 }
 
-impl<'a> ReminderCtx<'a> {
+impl<'a> Scheduler<'a> {
     pub fn new(bot: Bot, rx: &'a mut Receiver<Event>, db: Connection)
                -> Result<Self, Box<dyn std::error::Error>> {
         let reminders =
@@ -673,7 +673,7 @@ impl<'a> ReminderCtx<'a> {
     }
 }
 
-pub async fn reminder_loop(ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
+pub async fn reminder_loop(ctx: &mut Scheduler<'_>) -> Result<(), Error> {
     tokio::select! {
         _ = sleep(Duration::from_secs(10*60)) => {
             if let Some(sched) = checkout_schedule(ctx).await {

@@ -59,7 +59,7 @@ pub struct EventCtx<'a> {
 
 impl<'a> EventCtx<'a> {
     pub async fn send_message(&self, message: String) {
-        let _ = ReminderCtx::wrap_retry(self.bot.send_message(self.chat.id, message)).await;
+        let _ = Scheduler::wrap_retry(self.bot.send_message(self.chat.id, message)).await;
     }
 }
 
@@ -145,7 +145,7 @@ pub async fn schedule_unsubscribe(ctx: EventCtx<'_>) {
 pub async fn send_start(ctx: EventCtx<'_>) {
     let mut cmds = Vec::from_iter(&ctx.commands.commands);
     cmds.sort_by_key(|x| x.0);
-    let _ = ReminderCtx::wrap_retry
+    let _ = Scheduler::wrap_retry
         (ctx.bot.send_message
          (ctx.chat.id,
           cmds.iter().fold(String::new(), |mut s, command| {
@@ -154,7 +154,7 @@ pub async fn send_start(ctx: EventCtx<'_>) {
           }))).await;
 }
 
-pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), Error> {
+pub async fn handle_event(ctx: &mut Scheduler<'_>, resp: Event) -> Result<(), Error> {
     match resp {
         Event::Callback(chat, message_id, handler) => {
             let handle = match ctx.db.lock().await
