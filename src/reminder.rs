@@ -26,6 +26,16 @@ impl Reminder {
         Self {id: 0, chat, message, firetime, period}
     }
 
+    fn from_primitives(id: u64, chat: i64, firetime: i64, period: Option<u64>, message: Option<String>) -> Self {
+        Self {
+            id,
+            chat: ChatId(chat),
+            period: period.map(Duration::from_secs),
+            firetime: timestamp_to_instant(firetime),
+            message: message.unwrap_or("".to_string())
+        }
+    }
+
     async fn remind(&mut self, ctx: &mut ReminderCtx<'_>) -> Result<(), Error> {
         let dismiss_button = vec![vec![
             ("Dismiss".into(), json!({"action": "dismiss", "reminder_id": self.id}))
@@ -136,16 +146,13 @@ impl<'a> ReminderCtx<'a> {
         let reminders =
             BinaryHeap::from_iter(
                 db.prepare("SELECT * FROM Reminders")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
-                    .filter_map(|x| Some(x.ok()?))
-                    .map(|(id, chat, firetime, period, message):
-                         (_, _, _, Option<u64>, Option<String>)| Reminder {
-                             id,
-                             chat: ChatId(chat),
-                             firetime: timestamp_to_instant(firetime),
-                             period: period.map(Duration::from_secs),
-                             message: message.unwrap_or("".to_string())
-                         }));
+                    .query_map([], |row| Ok(Reminder::from_primitives(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?)))?
+                    .filter_map(|x| x.ok()));
 
         Ok(Self {
             bot,
@@ -174,8 +181,11 @@ impl<'a> ReminderCtx<'a> {
                     self.edit_message_text(chat_id, msg_id, "No active reminders").await?;
                 }
             },
-            Counters(page) => {
+            Counters(page, from_menu) => {
                 if self.get_counter_count(chat_id).await? > 0 {
+                    if from_menu {
+                        self.edit_message_text(chat_id, msg_id, "📄 Counters:").await?;
+                    }
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
@@ -183,8 +193,11 @@ impl<'a> ReminderCtx<'a> {
                     self.edit_message_text(chat_id, msg_id, "No counters").await?;
                 }
             },
-            Reminders(page) => {
+            Reminders(page, from_menu) => {
                 if self.reminders.iter().filter(|x| x.chat == chat_id).count() > 0 {
+                    if from_menu {
+                        self.edit_message_text(chat_id, msg_id, "📄 Reminders:").await?;
+                    }
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
                         .await?;
@@ -209,6 +222,21 @@ impl<'a> ReminderCtx<'a> {
                 ];
                 self.edit_message_text_html_reply_markup(chat_id, msg_id, &message, buttons).await?;
             },
+            Reminder(id, page) => {
+                if let Some(crate::Reminder{period, firetime, message, ..}) = self.get_reminder(id).await {
+                    let mut message = format!("Reminder:\n  Message: {message}\n  Firetime: {}\n", Fmt(firetime));
+                    if let Some(period) = period {
+                        message.push_str(&format!("  Period: {}", Fmt(period)));
+                    }
+
+                    let buttons = vec![
+                        vec![("Remove".to_owned(), json!({"action": "remove_reminder", "page": page, "id": id}))],
+                        vec![("Back".to_owned(), json!({"action": "change_page", "page": page, "page_name": "page_reminders", "from_menu": true}))],
+                        vec![("Close".to_owned(), json!({"action": "close"}))],
+                    ];
+                    self.edit_message_text_html_reply_markup(chat_id, msg_id, &message, buttons).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -279,7 +307,7 @@ impl<'a> ReminderCtx<'a> {
                  .map(|x| (
                      format!("{} | {}{}", x.message, Fmt(x.firetime),
                              x.period.map(|x| format!(" every {}", Fmt(x))).unwrap_or("".to_string())),
-                     json!({"action": "remove", "page": page, "id": x.id}))
+                     json!({"action": "reminder", "page": page, "id": x.id}))
                  ).map(|x| vec![x]).collect(),
                  "page_reminders")
             },
@@ -301,6 +329,7 @@ impl<'a> ReminderCtx<'a> {
                          ]).collect()
                  ).unwrap_or(vec![]), "page_counters")
             },
+            KeyboardType::Reminder |
             KeyboardType::Counter => (0, vec![vec![]], ""),
         };
 
@@ -318,6 +347,26 @@ impl<'a> ReminderCtx<'a> {
         buttons
     }
 
+    async fn get_reminder(&self, id: u64) -> Option<Reminder> {
+        Some(match self.db.lock().await
+            .query_row("SELECT * FROM Reminders WHERE id = ?1",
+                       params![id], |row| Ok(
+                           Reminder::from_primitives(
+                               row.get(0)?,
+                               row.get(1)?,
+                               row.get(2)?,
+                               row.get(3)?,
+                               row.get(4)?
+                           )))
+             {
+                 Err(err) => {
+                     eprintln!("{err:?}");
+                     return None
+                 }
+                 Ok(reminder) => reminder,
+             })
+    }
+
     pub async fn button_click_handle(&mut self, chat_id: ChatId, message_id: MessageId, handle: String) -> Result<(), Error> {
         let value: Value = serde_json::from_str(&handle)?;
         let action = &value["action"];
@@ -331,22 +380,27 @@ impl<'a> ReminderCtx<'a> {
             page: Option<u64>,
             from_menu: Option<bool>
         }
+        #[derive(Deserialize)]
+        struct Reminder {
+            id: u64,
+            page: u64,
+            from_menu: Option<bool>
+        }
 
         match action {
             Value::String(val) if val.as_str() == "close" => {
                 self.edit_message_text_html(chat_id, message_id, &italic("*Closed*")).await?;
             },
-            Value::String(val) if val.as_str() == "remove" => {
-                #[derive(Deserialize)]
-                struct RemoveReminder {
-                    id: u64,
-                    page: u64,
-                }
-                let RemoveReminder{id, page} = serde_json::from_value(value)?;
+            Value::String(val) if val.as_str() == "remove_reminder" => {
+                let Reminder{id, page, ..} = serde_json::from_value(value)?;
                 self.reminders.retain(|x| x.id != id);
                 self.db.lock().await
                     .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
-                self.update_keyboard(message_id, chat_id, Reminders(page)).await?;
+                self.update_keyboard(message_id, chat_id, Reminders(page, true)).await?;
+            },
+            Value::String(val) if val.as_str() == "reminder" => {
+                let Reminder{id, page, ..} = serde_json::from_value(value)?;
+                self.update_keyboard(message_id, chat_id, Reminder(id, page)).await?;
             },
             Value::String(val) if val.as_str() == "dismiss" => {
                 #[derive(Deserialize)]
@@ -377,6 +431,7 @@ impl<'a> ReminderCtx<'a> {
                 } =>
             {
                 let CounterAction{name, page, from_menu} = CounterAction::deserialize(&value)?;
+                let from_menu = from_menu.unwrap_or(false);
                 let _ = match val.as_str() {
                     "increment_counter" => self.increment_counter(chat_id, &name).await,
                     "decrement_counter" => self.decrement_counter(chat_id, &name).await,
@@ -384,11 +439,12 @@ impl<'a> ReminderCtx<'a> {
                     _ => unreachable!()
                 };
                 if let Some(page) = page {
-                    if Some(true) == from_menu {
-                        self.update_keyboard(message_id, chat_id, Counter(&name, page))
+                    let update = if from_menu {
+                        Counter(&name, page)
                     } else {
-                        self.update_keyboard(message_id, chat_id, Counters(page))
-                    }.await?;
+                        Counters(page, false)
+                    };
+                    self.update_keyboard(message_id, chat_id, update).await?;
                 }
             },
             Value::String(val) if val.as_str() == "remove_counter" => {
@@ -397,10 +453,7 @@ impl<'a> ReminderCtx<'a> {
                     self.send_message(chat_id, "Failed to delete counter").await?;
                 }
                 if let Some(page) = page {
-                    if Some(true) == from_menu {
-                        self.edit_message_text(chat_id, message_id, "📄 Counters: ").await?;
-                    }
-                    self.update_keyboard(message_id, chat_id, Counters(page)).await?;
+                    self.update_keyboard(message_id, chat_id, Counters(page, from_menu.unwrap_or(false))).await?;
                 }
             },
             Value::String(val) if val.as_str() == "change_page" => {
@@ -409,12 +462,14 @@ impl<'a> ReminderCtx<'a> {
                     page: u64,
                     #[serde(borrow)]
                     page_name: Cow<'a, str>,
+                    from_menu: Option<bool>
                 }
-                let ChangePage{page_name, page} = ChangePage::deserialize(value)?;
+                let ChangePage{page_name, page, from_menu} = ChangePage::deserialize(value)?;
+                let from_menu = from_menu.unwrap_or(false);
                 let update = match &*page_name {
-                    "page_reminders" => Some(Reminders(page)),
+                    "page_reminders" => Some(Reminders(page, from_menu)),
                     "page_active" => Some(ActiveReminders(page)),
-                    "page_counters" => Some(Counters(page)),
+                    "page_counters" => Some(Counters(page, from_menu)),
                     _ => None,
                 };
                 if let Some(update) = update {

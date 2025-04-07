@@ -1,6 +1,7 @@
 use crate::*;
 
 pub enum KeyboardType {
+    Reminder,
     ActiveReminders,
     Reminders,
     Counters,
@@ -8,9 +9,10 @@ pub enum KeyboardType {
 }
 
 pub enum KeyboardUpdate<'a> {
+    Reminder(u64, u64),
     ActiveReminders(u64),
-    Reminders(u64),
-    Counters(u64),
+    Reminders(u64, bool),
+    Counters(u64, bool),
     Counter(&'a str, u64)
 }
 
@@ -18,8 +20,9 @@ impl KeyboardUpdate<'_> {
     pub fn typ(&self) -> KeyboardType {
         match self {
             Self::ActiveReminders(_) => KeyboardType::ActiveReminders,
-            Self::Reminders(_) => KeyboardType::Reminders,
-            Self::Counters(_) => KeyboardType::Counters,
+            Self::Reminders(_, _) => KeyboardType::Reminders,
+            Self::Reminder(_, _) => KeyboardType::Reminder,
+            Self::Counters(_, _) => KeyboardType::Counters,
             Self::Counter(_, _) => KeyboardType::Counter,
         }
     }
@@ -196,7 +199,11 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
             ctx.reminders.push(reminder);
         },
         Event::Counters(chat) => {
-            ctx.send_message_html_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
+            if ctx.get_counter_count(chat).await? > 0 {
+                ctx.send_message_html_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
+            } else {
+                ctx.send_message(chat, "No counters").await?;
+            }
         },
         Event::ActiveReminders(chat) => {
             let mut answer = String::new();
