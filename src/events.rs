@@ -3,6 +3,7 @@ use crate::*;
 pub enum KeyboardType {
     Reminder,
     ActiveReminders,
+    ActiveReminder,
     Reminders,
     Counters,
     Counter
@@ -10,7 +11,8 @@ pub enum KeyboardType {
 
 pub enum KeyboardUpdate<'a> {
     Reminder(u64, u64),
-    ActiveReminders(u64),
+    ActiveReminders(u64, bool),
+    ActiveReminder(u64, u64),
     Reminders(u64, bool),
     Counters(u64, bool),
     Counter(&'a str, u64)
@@ -19,7 +21,8 @@ pub enum KeyboardUpdate<'a> {
 impl KeyboardUpdate<'_> {
     pub fn typ(&self) -> KeyboardType {
         match self {
-            Self::ActiveReminders(_) => KeyboardType::ActiveReminders,
+            Self::ActiveReminders(_, _) => KeyboardType::ActiveReminders,
+            Self::ActiveReminder(_, _) => KeyboardType::ActiveReminder,
             Self::Reminders(_, _) => KeyboardType::Reminders,
             Self::Reminder(_, _) => KeyboardType::Reminder,
             Self::Counters(_, _) => KeyboardType::Counters,

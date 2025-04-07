@@ -170,38 +170,27 @@ impl<'a> ReminderCtx<'a> {
         ) -> Result<(), Error>
     {
         use KeyboardUpdate::*;
-        let kbt = update.typ();
         match update {
-            ActiveReminders(page) => {
+            ref update @ (ActiveReminders(page, from_menu) |
+                          Counters(page, from_menu) |
+                          Reminders(page, from_menu)) =>
+            {
+                let kbt = update.typ();
+                let (title, noents) = match kbt {
+                    KeyboardType::ActiveReminders => ("📄 Active Reminders:", "No active reminders"),
+                    KeyboardType::Reminders => ("📄 Reminders:", "No reminders"),
+                    KeyboardType::Counters => ("📄 Counters:", "No counters"),
+                    _ => unreachable!()
+                };
+
                 if self.get_active_reminders_count(chat_id).await? > 0 {
+                    if from_menu {
+                        self.edit_message_text(chat_id, msg_id, title).await?;
+                    }
                     self.edit_message_reply_markup
                         (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await).await?;
                 } else {
-                    self.edit_message_text(chat_id, msg_id, "No active reminders").await?;
-                }
-            },
-            Counters(page, from_menu) => {
-                if self.get_counter_count(chat_id).await? > 0 {
-                    if from_menu {
-                        self.edit_message_text(chat_id, msg_id, "📄 Counters:").await?;
-                    }
-                    self.edit_message_reply_markup
-                        (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
-                        .await?;
-                } else {
-                    self.edit_message_text(chat_id, msg_id, "No counters").await?;
-                }
-            },
-            Reminders(page, from_menu) => {
-                if self.reminders.iter().filter(|x| x.chat == chat_id).count() > 0 {
-                    if from_menu {
-                        self.edit_message_text(chat_id, msg_id, "📄 Reminders:").await?;
-                    }
-                    self.edit_message_reply_markup
-                        (chat_id, msg_id, self.get_keyboard(chat_id, page, kbt).await)
-                        .await?;
-                } else {
-                    self.edit_message_text(chat_id, msg_id, "No reminders").await?;
+                    self.edit_message_text(chat_id, msg_id, noents).await?;
                 }
             },
             Counter(name, page) => {
@@ -218,6 +207,19 @@ impl<'a> ReminderCtx<'a> {
                         ("Back".to_owned(), json!({"action": "change_page", "page": page, "page_name": "page_counters", "from_menu": true})),
                         ("Close".to_owned(), json!({"action": "close"}))
                     ]
+                ];
+                self.edit_message_text_html_reply_markup(chat_id, msg_id, &message, buttons).await?;
+            },
+            ActiveReminder(id, page) => {
+                let (message, firetime): (Option<String>, _) = self.db.lock().await
+                    .query_row("SELECT message, firetime FROM ActiveReminders WHERE message_id = ?1 AND chat = ?2",
+                               params![id, chat_id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let message = format!("Message: {}\nFiretime: {}", message.unwrap_or(italic("*no message*")), timestamp_to_string(firetime));
+
+                let buttons = vec![
+                    vec![("Dismiss".to_owned(), json!({"action": "dismiss", "message_id": id, "page": page}))],
+                    vec![("Back".to_owned(), json!({"action": "change_page", "page_name": "page_active", "page": page, "from_menu": true}))],
+                    vec![("Close".to_owned(), json!({"action": "close"}))]
                 ];
                 self.edit_message_text_html_reply_markup(chat_id, msg_id, &message, buttons).await?;
             },
@@ -286,7 +288,7 @@ impl<'a> ReminderCtx<'a> {
                       reminders.iter()
                       .map(|(desc, firetime, message_id)| vec![(
                           format!("{desc} | {}", timestamp_to_string(*firetime)),
-                          json!({"action": "dismiss", "page": page, "message_id": message_id}))])
+                          json!({"action": "active_reminder", "page": page, "message_id": message_id}))])
                       .collect()
                  ).unwrap_or(vec![]), "page_active")
             },
@@ -329,6 +331,7 @@ impl<'a> ReminderCtx<'a> {
                  ).unwrap_or(vec![]), "page_counters")
             },
             KeyboardType::Reminder |
+            KeyboardType::ActiveReminder |
             KeyboardType::Counter => (0, vec![vec![]], ""),
         };
 
@@ -390,15 +393,25 @@ impl<'a> ReminderCtx<'a> {
                 self.edit_message_text_html(chat_id, message_id, &italic("*Closed*")).await?;
             },
             Value::String(val) if val.as_str() == "remove_reminder" => {
-                let Reminder{id, page, ..} = serde_json::from_value(value)?;
+                let Reminder{id, page} = serde_json::from_value(value)?;
                 self.reminders.retain(|x| x.id != id);
                 self.db.lock().await
                     .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
                 self.update_keyboard(message_id, chat_id, Reminders(page, true)).await?;
             },
             Value::String(val) if val.as_str() == "reminder" => {
-                let Reminder{id, page, ..} = serde_json::from_value(value)?;
+                let Reminder{id, page} = serde_json::from_value(value)?;
                 self.update_keyboard(message_id, chat_id, Reminder(id, page)).await?;
+            },
+            Value::String(val) if val.as_str() == "active_reminder" => {
+                #[derive(Deserialize)]
+                struct ActiveReminder {
+                    message_id: u64,
+                    page: u64,
+                }
+
+                let ActiveReminder{message_id: id, page} = serde_json::from_value(value)?;
+                self.update_keyboard(message_id, chat_id, KeyboardUpdate::ActiveReminder(id, page)).await?;
             },
             Value::String(val) if val.as_str() == "dismiss" => {
                 #[derive(Deserialize)]
@@ -410,7 +423,7 @@ impl<'a> ReminderCtx<'a> {
                     Ok(Dismiss{message_id: reminder_id, page}) => {
                         let reminder_id = MessageId(reminder_id);
                         self.dismiss_message(chat_id, reminder_id).await?;
-                        self.update_keyboard(message_id, chat_id, ActiveReminders(page)).await?;
+                        self.update_keyboard(message_id, chat_id, ActiveReminders(page, true)).await?;
                     },
                     Err(_) => self.dismiss_message(chat_id, message_id).await?
                 }
@@ -466,7 +479,7 @@ impl<'a> ReminderCtx<'a> {
                 let from_menu = from_menu.unwrap_or(false);
                 let update = match &*page_name {
                     "page_reminders" => Some(Reminders(page, from_menu)),
-                    "page_active" => Some(ActiveReminders(page)),
+                    "page_active" => Some(ActiveReminders(page, from_menu)),
                     "page_counters" => Some(Counters(page, from_menu)),
                     _ => None,
                 };
