@@ -48,11 +48,12 @@ pub enum Event {
 }
 
 pub struct EventCtx<'a> {
-    pub bot: &'a Bot,
+    pub bot: Bot,
     pub chat: &'a Chat,
     pub tx: &'a Sender<Event>,
-    pub args: &'a Vec<&'a str>,
-    pub commands: &'a Commands<'a>
+    pub args: Vec<&'a str>,
+    pub commands: &'a Commands<'a>,
+    pub program: Option<&'a str>
 }
 
 impl<'a> EventCtx<'a> {

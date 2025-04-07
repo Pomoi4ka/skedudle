@@ -1,6 +1,7 @@
 use teloxide::{prelude::*, requests::*, types::{
     Chat, BotCommand, InlineKeyboardButton,
     InlineKeyboardMarkup, ParseMode, MessageId,
+    MessageEntityKind
 }, utils::html::*};
 use std::collections::{BinaryHeap, HashMap};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
@@ -14,6 +15,8 @@ use std::str::FromStr;
 mod time;
 mod events;
 mod reminder;
+mod compiler;
+
 use time::*;
 use events::*;
 use reminder::*;
@@ -43,7 +46,8 @@ enum CommandEnums {
     ScheduleUnsubscribe,
     Schedule,
     DismissAll,
-    Start
+    Start,
+    Run
 }
 
 impl Commands<'_> {
@@ -61,6 +65,7 @@ impl Commands<'_> {
                 ("/schedulesubscribe",   (CommandEnums::ScheduleSubscribe,    "Subscribe for schedule updates")),
                 ("/scheduleunsubscribe", (CommandEnums::ScheduleUnsubscribe,  "Unsubscribe for schedule updates")),
                 ("/schedule",            (CommandEnums::Schedule,             "Send current schedule")),
+                ("/run",                 (CommandEnums::Run,                  "Run program")),
             ])
         })
     }
@@ -95,42 +100,70 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
 }
 
 impl CommandEnums {
-    async fn run(&self, ctx: EventCtx<'_>) {
-        match self {
+    async fn run(&self, ctx: EventCtx<'_>) -> Result<(), Error> {
+        Ok(match self {
             Self::Start               => send_start(ctx).await,
-            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await.unwrap(),
+            Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await?,
             Self::Remind              => remind(ctx).await,
             Self::NewCounter          => new_counter(ctx).await,
             Self::Counters            => list_counters(ctx).await,
-            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.chat.id)).await.unwrap(),
+            Self::ActiveReminders     => ctx.tx.send(Event::ActiveReminders(ctx.chat.id)).await?,
             Self::RemoveCounter       => ctx.tx.send(
                 Event::RemoveCounter(ctx.chat.id, ctx.args.iter()
                                      .map(|x| x.to_string()).collect(),
-                                     true)).await.unwrap(),
+                                     true)).await?,
             Self::ScheduleSubscribe   => schedule_subscribe(ctx).await,
             Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
-            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await.unwrap(),
-            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await.unwrap(),
-        }
+            Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await?,
+            Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await?,
+            Self::Run                 => {
+                if let Some(program) = ctx.program {
+                    let program = match compiler::Expr::parse(program) {
+                        Ok(program) => program,
+                        Err(err) => {
+                            ctx.send_message(format!("{err}")).await;
+                            return Ok(())
+                        }
+                    };
+                    match compiler::Program::compile(HashMap::new(), &program) {
+                        Ok(program) => {},
+                        Err(err) => {
+                            ctx.send_message(format!("{err}")).await;
+                            return Ok(())
+                        }
+                    }
+                }
+            },
+        })
     }
 }
 
-async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sender<Event>, message_text: String) -> Result<(), Error> {
-    let mut iter = message_text.split(' ').filter(|x| !x.is_empty());
-    let command = iter.next().ok_or("Empty command")?;
-    let args: Vec<_> = iter.collect();
+async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sender<Event>, message: Message, message_text: String) -> Result<(), Error> {
+    let command = message_text.split_once("\n").map(|x| x.0).unwrap_or(&message_text);
+    let mut parts = command.split(' ').filter(|x| !x.is_empty());
+    let command = parts.next().ok_or("Empty command")?;
+    let args: Vec<_> = parts.collect();
+    let program = message.parse_entities()
+        .map(|es| es.iter()
+             .filter(|e| e.kind() == &MessageEntityKind::Pre{
+                 language: Some("rust".to_owned())
+             })
+             .map(|e| e.text())
+             .next())
+        .flatten();
 
     let command_ctx = EventCtx {
-        bot: &bot,
+        bot,
         chat: &chat,
         tx: &tx,
-        args: &args,
+        args,
         commands: &commands,
+        program,
     };
     match command.chars().next() {
         Some('/') => {
             if let Some(command) = commands.commands.get(command.split("@").next().unwrap()) {
-                command.0.run(command_ctx).await;
+                command.0.run(command_ctx).await?;
             } else {
                 command_ctx.send_message(format!("❌ Unknown command: {command}")).await;
             }
@@ -141,7 +174,7 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
                 command_ctx.send_message(format!("❌ Unknown prefix: {}", unknown)).await;
             }
         },
-        None => panic!("Should never happen"),
+        None => {}
     }
 
     Ok(())
