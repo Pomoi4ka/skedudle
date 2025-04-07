@@ -590,7 +590,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn button_cleanup(&self, chat: ChatId, msg_id: MessageId) -> Result<(), Error> {
-        let tx = Transaction::new(&self).await?;
+        let mut tx = Transaction::new(&self).await?;
         Self::button_cleanup_tx(&tx, chat, msg_id)?;
         tx.commit()?;
         Ok(())
@@ -598,7 +598,7 @@ impl<'a> ReminderCtx<'a> {
 
     pub async fn send_message_html_markup(&self, chat: ChatId, message: &str, keyboard: Vec<Vec<(String, Value)>>) -> Result<Message, Error>
     {
-        let tx = Transaction::new(&self).await?;
+        let mut tx = Transaction::new(&self).await?;
 
         let (ids, keyboard) = Self::button_prelude(&tx, keyboard)?;
 
@@ -611,7 +611,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn edit_message_reply_markup(&self, chat: ChatId, msg_id: MessageId, keyboard: Vec<Vec<(String, Value)>>) -> Result<Message, Error> {
-        let tx = Transaction::new(&self).await?;
+        let mut tx = Transaction::new(&self).await?;
         let (ids, keyboard) = Self::button_prelude(&tx, keyboard)?;
         let message = Self::wrap_retry(self.bot.edit_message_reply_markup(chat, msg_id).reply_markup(keyboard)).await?;
         Self::button_cleanup_tx(&tx, chat, message.id)?;
@@ -621,7 +621,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     async fn edit_message_text_html_reply_markup(&self, chat: ChatId, msg_id: MessageId, text: &str, keyboard: Vec<Vec<(String, Value)>>) -> Result<Message, Error> {
-        let tx = Transaction::new(&self).await?;
+        let mut tx = Transaction::new(&self).await?;
         let (ids, keyboard) = Self::button_prelude(&tx, keyboard)?;
 
         let message = Self::wrap_retry(self.bot.edit_message_text(chat, msg_id, text)
