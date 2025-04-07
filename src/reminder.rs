@@ -524,7 +524,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     fn button_epilogue(tx: &Transaction<'_>, ids: Vec<u64>, chat_id: ChatId, message: &Message) -> Result<(), Error> {
-        let mut stmt = tx.db.prepare("INSERT INTO MessageButtons VALUES (?1, ?2, ?3)")?;
+        let mut stmt = tx.db.prepare("INSERT INTO MessageButtons (chat, message_id, handler_id) VALUES (?1, ?2, ?3)")?;
         for handler_id in &ids {
             stmt.execute([chat_id.0, message.id.0.into(), (*handler_id) as i64])?;
         }
@@ -532,12 +532,7 @@ impl<'a> ReminderCtx<'a> {
     }
 
     fn button_cleanup_tx(tx: &Transaction<'_>, chat: ChatId, msg_id: MessageId) -> Result<(), Error> {
-        tx.db.execute("
-DELETE FROM ButtonHandlers WHERE id IN (
-    SELECT handler_id
-    FROM MessageButtons
-    WHERE chat = ?1 AND message_id = ?2)", params![chat.0, msg_id.0])?;
-        tx.db.execute("DELETE FROM MessageButtons WHERE chat = ?1 AND message_id = ?2", params![chat.0, msg_id.0])?;
+        tx.db.execute("UPDATE MessageButtons SET deleted_at = CURRENT_TIMESTAMP WHERE chat = ?1 AND message_id = ?2", params![chat.0, msg_id.0])?;
         Ok(())
     }
 

@@ -264,11 +264,23 @@ chat INTEGER NOT NULL PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS MessageButtons (
 chat INTEGER NOT NULL,
 message_id INTEGER NOT NULL,
+deleted_at DATETIME DEFAULT NULL,
 handler_id INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS ButtonHandlers (
 id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
-handle TEXT NOT NULL);")?;
+handle TEXT NOT NULL);
+
+CREATE TRIGGER IF NOT EXISTS delete_deleted_buttons
+AFTER INSERT ON MessageButtons
+FOR EACH ROW
+BEGIN
+    DELETE FROM ButtonHandlers WHERE id IN (
+        SELECT handler_id FROM MessageButtons WHERE deleted_at <= datetime('now', '-1 minute')
+    );
+    DELETE FROM MessageButtons WHERE deleted_at <= datetime('now', '-1 minute');
+END;
+")?;
     Ok(c)
 }
 
