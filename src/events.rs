@@ -1,9 +1,34 @@
 use crate::*;
 
 pub enum KeyboardType {
+    Reminder,
     ActiveReminders,
+    ActiveReminder,
     Reminders,
     Counters,
+    Counter
+}
+
+pub enum KeyboardUpdate<'a> {
+    Reminder(u64, u64),
+    ActiveReminders(u64, bool),
+    ActiveReminder(u64, u64),
+    Reminders(u64, bool),
+    Counters(u64, bool),
+    Counter(&'a str, u64)
+}
+
+impl KeyboardUpdate<'_> {
+    pub fn typ(&self) -> KeyboardType {
+        match self {
+            Self::ActiveReminders(_, _) => KeyboardType::ActiveReminders,
+            Self::ActiveReminder(_, _) => KeyboardType::ActiveReminder,
+            Self::Reminders(_, _) => KeyboardType::Reminders,
+            Self::Reminder(_, _) => KeyboardType::Reminder,
+            Self::Counters(_, _) => KeyboardType::Counters,
+            Self::Counter(_, _) => KeyboardType::Counter,
+        }
+    }
 }
 
 #[deny(dead_code)]
@@ -11,17 +36,15 @@ pub enum Event {
     Counters(ChatId),
     CreateCounter(ChatId, Counter),
     RemoveCounter(ChatId, Vec<String>, bool),
-    RemoveReminder(u64),
     Remind(Reminder),
     Reminders(ChatId),
     ActiveReminders(ChatId),
     Inc(ChatId, String, bool),
-    Dismiss(ChatId, MessageId),
     DismissAll(ChatId),
     ScheduleSubscribe(ChatId),
     ScheduleUnsubscribe(ChatId),
     Schedule(ChatId),
-    UpdateKeyboard(KeyboardType, MessageId, ChatId, u64),
+    Callback(ChatId, MessageId, u64),
 }
 
 pub struct EventCtx<'a> {
@@ -131,10 +154,17 @@ pub async fn send_start(ctx: EventCtx<'_>) {
 
 pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), Error> {
     match resp {
-        Event::RemoveReminder(id) => {
-            ctx.reminders.retain(|x| x.id != id);
-            ctx.db.lock().await
-                .execute("DELETE FROM Reminders WHERE id = ?1", params![id])?;
+        Event::Callback(chat, message_id, handler) => {
+            let handle = match ctx.db.lock().await
+                .query_row("SELECT handle FROM ButtonHandlers JOIN MessageButtons ON ButtonHandlers.id = MessageButtons.handler_id WHERE ButtonHandlers.id = ?1 AND MessageButtons.chat = ?2 AND MessageButtons.message_id = ?3",
+                           params![handler, chat.0, message_id.0], |row| row.get(0))
+            {
+                Ok(handle) => handle,
+                Err(_) => {
+                    return Err(format!("Button handler by id {handler} does not exists in DB").into())
+                },
+            };
+            ctx.button_click_handle(chat, message_id, handle).await?;
         },
         Event::Reminders(chat) => {
             let answer = if ctx.reminders.iter().filter(|x| x.chat == chat).count() > 0 {
@@ -172,7 +202,11 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
             ctx.reminders.push(reminder);
         },
         Event::Counters(chat) => {
-            ctx.send_message_html_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
+            if ctx.get_counter_count(chat).await? > 0 {
+                ctx.send_message_html_markup(chat, "📄 Counters:\n", ctx.get_keyboard(chat, 1, KeyboardType::Counters).await).await?;
+            } else {
+                ctx.send_message(chat, "No counters").await?;
+            }
         },
         Event::ActiveReminders(chat) => {
             let mut answer = String::new();
@@ -197,9 +231,6 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
                     [..] => format!("❌ Counters `{}` weren't found.", failed.join(", ")),
                 }).await?;
             }
-        },
-        Event::Dismiss(chat, message_id) => {
-            ctx.dismiss_message(chat, message_id).await?;
         },
         Event::ScheduleSubscribe(chat) => {
             let msg = match ctx.db.lock().await
@@ -234,9 +265,6 @@ pub async fn handle_event(ctx: &mut ReminderCtx<'_>, resp: Event) -> Result<(), 
                 ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
             }
             ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
-        },
-        Event::UpdateKeyboard(kbt, msg_id, chat_id, updt) => {
-            ctx.update_keyboard(kbt, msg_id, chat_id, updt).await?;
         },
     }
     Ok(())

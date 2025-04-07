@@ -87,46 +87,8 @@ async fn checkout_schedule(ctx: &mut ReminderCtx<'_>) -> Option<Vec<String>> {
 async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), Error> {
     if let Some(ref data) = q.data {
         bot.answer_callback_query(q.id).await?;
-
-        let command: Vec<_> = data.split(":").collect();
-
         if let Some(message) = q.message {
-            match command[..] {
-                ["dismiss_btn"] => {
-                    tx.send(Event::Dismiss(message.chat().id, message.id())).await.unwrap();
-                },
-                ["close"] => {
-                    bot.edit_message_text(message.chat().id, message.id(), italic("*Closed*"))
-                        .parse_mode(ParseMode::Html).await?;
-                },
-                ["dismiss", page, message_id] => if let Ok(page) = page.parse::<u64>() {
-                    if let Some(message_id) = message_id.parse::<i32>().map(|x| MessageId(x)).ok() {
-                        tx.send(Event::Dismiss(message.chat().id, message_id)).await.unwrap();
-                        tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
-                    }
-                },
-                ["remove", page, id] => if let Ok(page) = page.parse::<u64>() {
-                    if let Some(id) = id.parse::<u64>().ok() {
-                        tx.send(Event::RemoveReminder(id)).await.unwrap();
-                        tx.send(Event::UpdateKeyboard(KeyboardType::Reminders, message.id(), message.chat().id, page)).await.unwrap();
-                    }
-                },
-                ["page_active", page] => if let Ok(page) = page.parse::<u64>() {
-                    tx.send(Event::UpdateKeyboard(KeyboardType::ActiveReminders, message.id(), message.chat().id, page)).await.unwrap();
-                },
-                ["page_reminders", page] => if let Ok(page) = page.parse::<u64>() {
-                    tx.send(Event::UpdateKeyboard(KeyboardType::Reminders, message.id(), message.chat().id, page)).await.unwrap();
-                },
-                ["remove_counter", page, counter_name] => if let Ok(page) = page.parse::<u64>() {
-                    tx.send(Event::RemoveCounter(message.chat().id, vec![counter_name.to_owned()], false)).await.unwrap();
-                    tx.send(Event::UpdateKeyboard(KeyboardType::Counters, message.id(), message.chat().id, page)).await.unwrap();
-                },
-                ["inc", page, counter_name] => if let Ok(page) = page.parse::<u64>() {
-                    tx.send(Event::Inc(message.chat().id, counter_name.to_owned(), false)).await.unwrap();
-                    tx.send(Event::UpdateKeyboard(KeyboardType::Counters, message.id(), message.chat().id, page)).await.unwrap();
-                },
-                _ => {}
-            }
+            tx.send(Event::Callback(message.chat().id, message.id(), data.parse::<u64>()?)).await?;
         }
     }
     Ok(())
@@ -273,31 +235,52 @@ async fn fetch_schedule() -> Result<Vec<Vec<String>>, Error> {
 
 fn init_db(p: &str) -> Result<Connection, Box<dyn std::error::Error>> {
     let c = Connection::open(p)?;
-    c.execute("CREATE TABLE IF NOT EXISTS Reminders (
+    c.execute_batch("
+CREATE TABLE IF NOT EXISTS Reminders (
 id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
 chat INTEGER NOT NULL,
 firetime INTEGER NOT NULL,
 period INTEGER,
-message TEXT
-)", ())?;
-    c.execute("CREATE TABLE IF NOT EXISTS ActiveReminders (
+message TEXT);
+
+CREATE TABLE IF NOT EXISTS ActiveReminders (
 message_id INTEGER NOT NULL,
 chat INTEGER NOT NULL,
 firetime INTEGER NOT NULL,
 period INTEGER,
 message TEXT,
-PRIMARY KEY (message_id, chat)
-)", ())?;
-    c.execute("CREATE TABLE IF NOT EXISTS Counters (
+PRIMARY KEY (message_id, chat));
+
+CREATE TABLE IF NOT EXISTS Counters (
 chat INTEGER NOT NULL,
 name TEXT NOT NULL,
 count INTEGER NOT NULL DEFAULT 0,
 description TEXT DEFAULT NULL,
-PRIMARY KEY (chat, name)
-)", ())?;
-    c.execute("CREATE TABLE IF NOT EXISTS Subscribers (
-chat INTEGER NOT NULL PRIMARY KEY
-)", ())?;
+PRIMARY KEY (chat, name));
+
+CREATE TABLE IF NOT EXISTS Subscribers (
+chat INTEGER NOT NULL PRIMARY KEY);
+
+CREATE TABLE IF NOT EXISTS MessageButtons (
+chat INTEGER NOT NULL,
+message_id INTEGER NOT NULL,
+deleted_at DATETIME DEFAULT NULL,
+handler_id INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS ButtonHandlers (
+id INTEGER PRIMARY KEY ASC AUTOINCREMENT,
+handle TEXT NOT NULL);
+
+CREATE TRIGGER IF NOT EXISTS delete_deleted_buttons
+AFTER INSERT ON MessageButtons
+FOR EACH ROW
+BEGIN
+    DELETE FROM ButtonHandlers WHERE id IN (
+        SELECT handler_id FROM MessageButtons WHERE deleted_at <= datetime('now', '-1 minute')
+    );
+    DELETE FROM MessageButtons WHERE deleted_at <= datetime('now', '-1 minute');
+END;
+")?;
     Ok(c)
 }
 
