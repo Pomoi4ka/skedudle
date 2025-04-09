@@ -883,6 +883,7 @@ impl<'a> Scope<'a> {
     }
 }
 
+#[derive(Debug)]
 pub struct Program {
     pub insts: Vec<Inst>,
     pub strings: Vec<String>,

@@ -695,6 +695,7 @@ pub async fn reminder_loop(ctx: &mut Scheduler) -> Result<(), Error> {
                 reminder.remind(ctx).await?;
             }
         },
+        Some(req) = ctx.responder.recv() => handle_request(ctx, req).await?,
         Some(resp) = ctx.rx.recv() => handle_event(ctx, resp).await?,
     }
     Ok(())

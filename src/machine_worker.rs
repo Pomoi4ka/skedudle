@@ -3,15 +3,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use vm::types::Primitive;
 use futures::{Future, FutureExt, future::{self, TryMaybeDone, try_maybe_done}};
+use tokio::sync::MutexGuard;
+use futures::poll;
+use futures::task::Poll::{Ready, Pending};
 
 // TODO: make machines restore their state
 
 pub enum Request {
     SendMessage(ChatId, String),
-    ReportError(vm::RuntimeError)
+    ReportError(ChatId, String)
 }
 
-type ExternResult = Pin<Box<dyn Future<Output = Result<(), vm::RuntimeError>> + Send>>;
+type ExternResult = Pin<Box<dyn Future<Output = Result<(), (ChatId, String)>> + Send>>;
 type ExternFn = Arc<dyn Extern + Send + Sync>;
 
 trait Extern {
@@ -78,19 +81,44 @@ pub struct MachineWorker {
     waiting: Vec<ExternResult>,
 }
 
+struct Proc<'a> {
+    chat: ChatId,
+    proc: MutexGuard<'a, vm::Process>,
+}
+
+impl Drop for Proc<'_> {
+    fn drop(&mut self) {
+        self.proc.state = vm::ProcessState::Ready;
+    }
+}
+
+impl Proc<'_> {
+    fn error(&mut self, err: vm::RuntimeError) -> Result<(), (ChatId, String)> {
+        self.proc.state = vm::ProcessState::Halted;
+        Err((self.chat, format!("{err}\nStacktrace:\n{}", self.proc.stack_trace())))
+    }
+
+    fn push(&mut self, p: Primitive) -> Result<(), (ChatId, String)> {
+        match self.proc.push(p) {
+            Ok(()) => Ok(()),
+            Err(err) => self.error(err)
+        }
+    }
+}
+
 impl MachineWorker {
     const MACHINE_INSTRUCTION_LIMIT: usize = 250000;
     const PROCESS_INSTRUCTION_LIMIT: usize = 100000;
 
     pub fn new(sched: Sender<Request>) -> Self {
-
         async fn foo(sched: Sender<Request>, chat: ChatId, p: Process, _: Vec<Primitive>)
-                     -> Result<(), vm::RuntimeError>
+                     -> Result<(), (ChatId, String)>
         {
+            let mut p = Proc { chat, proc: p.lock().await };
+
+            println!("We are in external!");
             sched.send(Request::SendMessage(chat, "Hello from foo!".to_owned())).await.unwrap();
-            let mut p = p.lock().await;
             p.push(Primitive::Null)?;
-            p.state = vm::ProcessState::Ready;
             Ok(())
         }
         Self {
@@ -109,7 +137,10 @@ impl MachineWorker {
 
         let pil = std::cmp::min(Self::MACHINE_INSTRUCTION_LIMIT - *pc, Self::PROCESS_INSTRUCTION_LIMIT);
         match process.state {
-            Ready => process.emul(pc, pil)?,
+            Ready => {
+                process.state = Running;
+                process.emul(pc, pil)?;
+            },
             Switching => {
                 if let Some((name, arity)) = process.get_interrupt() {
                     if let Some(ext) = self.externs.get(name) {
@@ -129,19 +160,23 @@ impl MachineWorker {
     }
 
     async fn execute_machine(&mut self, chat: ChatId, machine: &mut vm::Machine) -> bool {
-        if machine.procs.len() == 0 {
-            return true
-        }
         let ipc = machine.pc;
-        loop {
-            let pid = machine.pid % machine.procs.len();
+        let limit = std::cmp::min(6, machine.procs.len());
+        for _ in 0..limit {
+            let pid = machine.pid % match machine.procs.len() {
+                0 => return true,
+                n => n
+            };
             let proc = machine.procs[pid].clone();
-            match self.execute_proc(chat, &mut machine.pc, proc).await {
+            match self.execute_proc(chat, &mut machine.pc, proc.clone()).await {
                 Err(err) => {
-                    self.sched.send(Request::ReportError(err)).await.expect("Channel should not be closed");
+                    let err = format!("{err}\nStacktrace:\n{}",
+                                      proc.lock().await.stack_trace());
+                    self.sched.send(Request::ReportError(chat, err)).await
+                        .expect("Channel should not be closed");
                     machine.procs.swap_remove(pid);
                 },
-                Ok(false) => {
+                Ok(true) => {
                     machine.procs.swap_remove(pid);
                 }
                 _ => {
@@ -188,12 +223,12 @@ impl MachineWorker {
     pub async fn schedule(&mut self, mut rx: Receiver<(ChatId, compiler::Program)>) {
         let mut ms = Machines::new();
         loop {
-            if ms.machines.len() == self.waiting.len() {
+            if !self.waiting.is_empty() && ms.machines.len() == self.waiting.len() {
                 tokio::select! {
                     _ = Self::program_receiver(&mut ms, &mut rx) => {}
                     (err, _, _) = future::select_all(&mut self.waiting) => {
-                        if let Err(err) = err {
-                            self.sched.send(Request::ReportError(err)).await.expect("Channel should not be closed");
+                        if let Err((chat, err)) = err {
+                            self.sched.send(Request::ReportError(chat, err)).await.expect("Channel should not be closed");
                         }
                     }
                 }
@@ -202,11 +237,24 @@ impl MachineWorker {
                     Self::program_receiver(&mut ms, &mut rx).await;
                 }
                 self.execute_machines(&mut ms).await;
-                for waiting in &mut self.waiting {
-                    if let Err(err) = try_maybe_done(waiting).await {
-                        self.sched.send(Request::ReportError(err)).await.expect("Channel should not be closed");
+                let mut ready = vec![];
+                for (i, waiting) in self.waiting
+                    .iter_mut()
+                    .enumerate()
+                    .rev()
+                {
+                    match poll!(waiting) {
+                        Ready(Ok(_)) => {
+                            ready.push(i);
+                        }
+                        Ready(Err((chat, err))) => {
+                            self.sched.send(Request::ReportError(chat, err)).await.expect("Channel should not be closed");
+                            ready.push(i);
+                        },
+                        Pending => {}
                     }
                 }
+                ready.iter().for_each(|&i| { let _ = self.waiting.swap_remove(i); });
             }
         }
     }

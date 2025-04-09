@@ -274,3 +274,17 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
     }
     Ok(())
 }
+
+pub async fn handle_request(ctx: &mut Scheduler, req: machine_worker::Request) -> Result<(), Error> {
+    use machine_worker::Request::*;
+    match req {
+        SendMessage(chat, msg) => {
+            ctx.send_message(chat, &msg).await?;
+        },
+        ReportError(chat, err) => {
+            ctx.send_message(chat, &format!("Program error occurred: {err}")).await?;
+        }
+    }
+
+    Ok(())
+}

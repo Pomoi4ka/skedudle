@@ -8,7 +8,7 @@ use types::*;
 use compiler::*;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct CallFrame {
     ret: u32,
     opstack_prev: usize,
@@ -68,6 +68,7 @@ impl std::fmt::Display for RuntimeError {
 
 impl Error for RuntimeError {}
 
+#[derive(Debug)]
 pub struct Machine {
     pub procs: Vec<Arc<Mutex<Process>>>,
     pub pc: usize,
@@ -88,7 +89,7 @@ impl Machine {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 pub enum ProcessState {
     Halted,
     Waiting,
@@ -97,6 +98,7 @@ pub enum ProcessState {
     Switching,
 }
 
+#[derive(Debug)]
 pub struct Process {
     ip: u32,
     pub state: ProcessState,
@@ -138,7 +140,7 @@ impl Process {
 
     pub fn get_interrupt(&self) -> Option<(&str, usize)> {
         if let Some((name, arity)) = self.interrupt {
-            let name = &self.program.strings[name as usize];
+            let name = self.program.externs.get(&name)?;
             Some((name, arity))
         } else {
             None
@@ -178,11 +180,10 @@ impl Process {
     }
 
     #[inline]
-    fn call_extern(&mut self, ext: u32, arity: usize) -> Result<(), RuntimeError> {
+    fn call_extern(&mut self, ext: u32, arity: usize) {
         self.ip += 1;
         self.state = ProcessState::Switching;
         self.interrupt = Some((ext, arity));
-        Ok(())
     }
 
     #[inline]
@@ -352,9 +353,10 @@ impl Process {
         })
     }
 
-    fn stack_trace(&self) -> String {
-        [self.current_callframe()].iter()
-            .chain(self.call_stack[..self.call_stack_size].iter().rev())
+    pub fn stack_trace(&self) -> String {
+        let stack_depth = std::cmp::max(0, self.call_stack_size as isize - 8) as usize;
+        let mut st = [self.current_callframe()].iter()
+            .chain(self.call_stack[stack_depth..self.call_stack_size].iter().rev())
             .fold(String::new(), |mut s, CallFrame {pname, call_loc: (line, col), ..}| {
                 s.push_str(&format!("    at {} (<source>:{}:{})\n",
                                     match *pname {
@@ -363,7 +365,11 @@ impl Process {
                                     },
                                     line + 1, col + 1));
                 s
-            })
+            });
+        if stack_depth > 0 {
+            st.push_str("    at ...");
+        }
+        st
     }
 
     pub fn emul(&mut self, pc: &mut usize, instruction_limit: usize) -> Result<(), RuntimeError> {
@@ -584,7 +590,7 @@ impl Process {
                     }
                     self.op_stack_size -= arity;
                     match func {
-                        External(e) => self.call_extern(e, arity)?,
+                        External(e) => self.call_extern(e, arity),
                         Size(ip) => self.call(ip, arity)?,
                         Method(n) => self.call_method(n, obj, arity)?,
                         _ => return Err(RuntimeError::InvalidOperand),
@@ -594,7 +600,9 @@ impl Process {
                 _ => return Err(RuntimeError::InvalidInstruction),
             }
             *pc = pc.wrapping_add(1);
-            if pc.wrapping_sub(ipc) >= instruction_limit {
+            if pc.wrapping_sub(ipc) >= instruction_limit &&
+                self.state == ProcessState::Running
+            {
                 self.state = ProcessState::Ready;
             }
         }
