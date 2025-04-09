@@ -1,9 +1,9 @@
 use std::error::Error;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use crate::{Arc, Mutex};
 
 pub mod compiler;
-mod types;
+pub mod types;
 use types::*;
 use compiler::*;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ struct CallFrame {
     call_loc: (u32, u32)
 }
 
-enum RuntimeError {
+pub enum RuntimeError {
     Unimplemented,
     CallStackOverflow,
     StackUnderflow,
@@ -68,67 +68,85 @@ impl std::fmt::Display for RuntimeError {
 
 impl Error for RuntimeError {}
 
-trait Extern {
-    fn call(&self, program: &mut Machine, args: Vec<Primitive>) -> Result<Primitive, RuntimeError>;
+pub struct Machine {
+    pub procs: Vec<Arc<Mutex<Process>>>,
+    pub pc: usize,
+    pub pid: usize,
 }
 
-type ExternFn = Arc<dyn Extern + Send + Sync>;
+impl Machine {
+    pub fn new() -> Self {
+        Self {
+            procs: vec![],
+            pc: 0,
+            pid: 0
+        }
+    }
 
-impl<F: Fn(&mut Machine, Vec<Primitive>) -> Result<Primitive, RuntimeError>> Extern for CallableExtern<F> {
-    fn call(&self, program: &mut Machine, args: Vec<Primitive>) -> Result<Primitive, RuntimeError> {
-        (self.f)(program, args)
+    pub fn create_process(&mut self, program: Program) {
+        self.procs.push(Arc::new(Mutex::new(Process::create(program))));
     }
 }
 
-struct CallableExtern<F: Fn(&mut Machine, Vec<Primitive>) -> Result<Primitive, RuntimeError>> {
-    f: F
+#[derive(PartialEq)]
+pub enum ProcessState {
+    Halted,
+    Waiting,
+    Ready,
+    Running,
+    Switching,
 }
 
-impl<F: Fn(&mut Machine, Vec<Primitive>) -> Result<Primitive, RuntimeError> + 'static> CallableExtern<F> {
-    fn new(f: F) -> Arc<dyn Extern> {
-        Arc::new(Self {f})
-    }
-}
-
-pub struct Machine<'a> {
-    pc: usize,
+pub struct Process {
     ip: u32,
+    pub state: ProcessState,
+    interrupt: Option<(u32, usize)>,
     operand_stack: [Primitive; 64],
     op_stack_size: usize,
     call_stack: [CallFrame; 256],
     call_stack_size: usize,
     program: Program,
-    externs: &'a HashMap<&'static str, ExternFn>,
+    // TODO: process should have strings at runtime.
     lists: HashMap<u32, Vec<Primitive>>,
     frames: Vec<[Primitive; 256]>,
-    halted: bool,
-    loc: (u32, u32)
+    loc: (u32, u32),
 }
 
-impl<'a> Machine<'a> {
+impl Process {
     const ENTRY_FUNC_NAME: u16 = 0xffff;
 
-    fn create(program: Program, externs: &'a HashMap<&'static str, ExternFn>)
-              -> Machine<'a>
-    {
+    fn create(program: Program) -> Self {
         Self {
             operand_stack: [Primitive::Null; 64],
             op_stack_size: 0,
             call_stack: [CallFrame::default(); 256],
             call_stack_size: 0,
             program,
-            externs,
-            halted: false,
             ip: 0,
-            pc: 0,
             lists: HashMap::new(),
             frames: vec![[Primitive::Null; 256]],
-            loc: (0, 0)
+            loc: (0, 0),
+            state: ProcessState::Ready,
+            interrupt: None
+        }
+    }
+
+    pub fn get_args(&self, arity: usize) -> Vec<Primitive> {
+        self.operand_stack[self.op_stack_size..self.op_stack_size + arity]
+            .iter().rev().map(|&x| x).collect()
+    }
+
+    pub fn get_interrupt(&self) -> Option<(&str, usize)> {
+        if let Some((name, arity)) = self.interrupt {
+            let name = &self.program.strings[name as usize];
+            Some((name, arity))
+        } else {
+            None
         }
     }
 
     #[inline]
-    fn push(&mut self, p: Primitive) -> Result<(), RuntimeError> {
+    pub fn push(&mut self, p: Primitive) -> Result<(), RuntimeError> {
         if self.op_stack_size == self.operand_stack.len() {
             Err(RuntimeError::StackOverflow)
         } else {
@@ -162,20 +180,8 @@ impl<'a> Machine<'a> {
     #[inline]
     fn call_extern(&mut self, ext: u32, arity: usize) -> Result<(), RuntimeError> {
         self.ip += 1;
-        let f = if let Some(ext) = self.program.externs.get(&ext) {
-            if let Some(f) = self.externs.get(ext.as_str()) {
-                f.clone()
-            } else {
-                return Err(RuntimeError::LinkageFailure(ext.clone()))
-            }
-        } else {
-            return Err(RuntimeError::InvalidExtern(ext))
-        };
-
-        let args = self.operand_stack[self.op_stack_size..self.op_stack_size + arity]
-            .iter().rev().map(|&x| x).collect();
-        let result = f.call(self, args)?;
-        self.push(result)?;
+        self.state = ProcessState::Switching;
+        self.interrupt = Some((ext, arity));
         Ok(())
     }
 
@@ -360,25 +366,13 @@ impl<'a> Machine<'a> {
             })
     }
 
-    fn run(&mut self) {
-        match self.emul().map_err(|err| {
-            format!("Machine thrown an exception on ip 0x{:0>4x}, operand stack: {:?}, error: {err}\n{}",
-                    self.ip,
-                    &self.operand_stack[..self.op_stack_size], self.stack_trace())
-        }) {
-            Err(err) => {
-                print!("{}", err);
-            }
-            Ok(()) => {}
-        }
-    }
-
-    fn emul(&mut self) -> Result<(), RuntimeError> {
+    pub fn emul(&mut self, pc: &mut usize, instruction_limit: usize) -> Result<(), RuntimeError> {
         use InstOp::*;
         use Primitive::*;
 
+        let ipc = *pc;
         // println!("{:?} {:?}", self.program.insts[self.ip as usize], &self.operand_stack[..self.op_stack_size]);
-        while !self.halted {
+        while self.state == ProcessState::Running {
             match unsafe { &self.program.insts.get_unchecked(self.ip as usize) } {
                 Inst{op: Store, operand: Local(operand)} => {
                     let operand = *operand as usize;
@@ -545,12 +539,12 @@ impl<'a> Machine<'a> {
                         self.push(retval)?;
                         self.frames.pop();
                     } else {
-                        self.halted = true;
+                        self.state = ProcessState::Halted;
                     }
                 },
                 Inst{op: Push, operand} => {self.push(*operand)?; self.ip += 1},
                 Inst{op: PushList, ..} => {
-                    let mut id = self.pc as u32;
+                    let mut id = *pc as u32;
                     while self.lists.get(&id).is_some() {
                         id += 1;
                     }
@@ -599,7 +593,10 @@ impl<'a> Machine<'a> {
                 Inst{op: Invoke, ..} => return Err(RuntimeError::InvalidOperand),
                 _ => return Err(RuntimeError::InvalidInstruction),
             }
-            self.pc = self.pc.wrapping_add(1);
+            *pc = pc.wrapping_add(1);
+            if pc.wrapping_sub(ipc) >= instruction_limit {
+                self.state = ProcessState::Ready;
+            }
         }
         Ok(())
     }
@@ -680,7 +677,7 @@ impl InstOp {
 }
 
 #[derive(Debug)]
-struct Inst {
+pub struct Inst {
     op: InstOp,
     operand: Primitive,
 }

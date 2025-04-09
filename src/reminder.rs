@@ -36,7 +36,7 @@ impl Reminder {
         }
     }
 
-    async fn remind(&mut self, ctx: &mut Scheduler<'_>) -> Result<(), Error> {
+    async fn remind(&mut self, ctx: &mut Scheduler) -> Result<(), Error> {
         let dismiss_button = vec![vec![
             ("Dismiss".into(), json!({"action": "dismiss", "reminder_id": self.id}))
         ]];
@@ -96,13 +96,14 @@ async fn sleep_for_reminder(reminders: &BinaryHeap<Reminder>) {
     }
 }
 
-pub struct Scheduler<'a> {
+pub struct Scheduler {
     pub bot: Bot,
     pub reminders: BinaryHeap<Reminder>,
-    pub rx: &'a mut Receiver<Event>,
+    pub rx: Receiver<Event>,
     pub db: Mutex<Connection>,
     pub schedule: Vec<String>,
-    pub machines: HashMap<UserId, vm::Machine<'a>>,
+    pub mw: Sender<(ChatId, compiler::Program)>,
+    pub responder: Receiver<machine_worker::Request>,
 }
 
 // Rusqlite's Transaction<'_> does not implement Send, so
@@ -115,7 +116,7 @@ struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
-    async fn new(ctx: &'a Scheduler<'_>) -> Result<Self, Error> {
+    async fn new(ctx: &'a Scheduler) -> Result<Self, Error> {
         let db = ctx.db.lock().await;
         db.execute("BEGIN TRANSACTION", ())?;
         Ok(Self {
@@ -140,8 +141,8 @@ impl Drop for Transaction<'_> {
     }
 }
 
-impl<'a> Scheduler<'a> {
-    pub fn new(bot: Bot, rx: &'a mut Receiver<Event>, db: Connection)
+impl Scheduler {
+    pub fn new(bot: Bot, rx: Receiver<Event>, db: Connection)
                -> Result<Self, Box<dyn std::error::Error>> {
         let reminders =
             BinaryHeap::from_iter(
@@ -154,14 +155,23 @@ impl<'a> Scheduler<'a> {
                         row.get(4)?)))?
                     .filter_map(|x| x.ok()));
 
+        let (prog_tx, prog_rx) = mpsc::channel(10);
+
+        let (requester, responder) = mpsc::channel(10);
+
+        tokio::spawn(async move {
+            let mut mw = MachineWorker::new(requester);
+            mw.schedule(prog_rx).await;
+        });
+
         Ok(Self {
             bot,
             rx,
             db: db.into(),
             reminders,
             schedule: vec![],
-            // TODO: make machines restore their state
-            machines: HashMap::new(),
+            mw: prog_tx,
+            responder,
         })
     }
 
@@ -538,7 +548,7 @@ impl<'a> Scheduler<'a> {
     }
 
     pub async fn wrap_retry<R, P>(req: R) -> Result<Message, Error>
-    where R: Request<Payload = P, Err = teloxide::RequestError> + Clone,
+    where R: teloxide::prelude::Request<Payload = P, Err = teloxide::RequestError> + Clone,
           P: Payload<Output = Message>
     {
         let mut attempt = 0;
@@ -673,7 +683,7 @@ impl<'a> Scheduler<'a> {
     }
 }
 
-pub async fn reminder_loop(ctx: &mut Scheduler<'_>) -> Result<(), Error> {
+pub async fn reminder_loop(ctx: &mut Scheduler) -> Result<(), Error> {
     tokio::select! {
         _ = sleep(Duration::from_secs(10*60)) => {
             if let Some(sched) = checkout_schedule(ctx).await {

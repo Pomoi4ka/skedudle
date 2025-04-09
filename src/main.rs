@@ -17,6 +17,9 @@ mod events;
 mod reminder;
 mod vm;
 
+mod machine_worker;
+use machine_worker::*;
+
 use vm::compiler;
 
 use time::*;
@@ -81,7 +84,7 @@ struct Commands<'a> {
     commands: HashMap<&'a str, (CommandEnums, &'a str)>,
 }
 
-async fn checkout_schedule(ctx: &mut Scheduler<'_>) -> Option<Vec<String>> {
+async fn checkout_schedule(ctx: &mut Scheduler) -> Option<Vec<String>> {
     let sched = format_schedule(&fetch_schedule().await.ok()?);
     let diff = sched.iter()
         .filter(|x| ctx.schedule.iter().all(|y| &y != x))
@@ -127,7 +130,9 @@ impl CommandEnums {
                             return Ok(())
                         }
                     };
-                    match compiler::Program::compile(HashMap::new(), &program) {
+                    match compiler::Program::compile(HashMap::from([
+                        ("foo", 1)
+                    ]), &program) {
                         Ok(program) => {
                             ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?;
                         },
@@ -214,7 +219,7 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
     .collect()
 }
 
-async fn remind_subscribers(sched: &Vec<String>, ctx: &Scheduler<'_>) -> Result<(), Error> {
+async fn remind_subscribers(sched: &Vec<String>, ctx: &Scheduler) -> Result<(), Error> {
     let chats = ctx.db.lock().await
         .prepare("SELECT chat FROM Subscribers")?
         .query_map([], |row| row.get::<usize, i64>(0))?
@@ -338,18 +343,19 @@ async fn main() {
     let db = init_db("reminder.db").unwrap();
     let commands = Commands::init();
     commands.set_commands(&bot).await;
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Event>(100);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Event>(100);
 
     {
         let bot = bot.clone();
         tokio::spawn(async move {
-            let mut ctx = match Scheduler::new(bot, &mut cmd_rx, db) {
+            let mut ctx = match Scheduler::new(bot, cmd_rx, db) {
                 Err(e) => panic!("Could not create reminder context: {e}"),
                 Ok(ctx) => ctx,
             };
             if Ok(Ok(1)) != std::env::var("INITIAL_SCHEDULE_NOTIFY").map(|x| x.parse()) {
                 checkout_schedule(&mut ctx).await;
             };
+
             loop {
                 if let Err(e) = reminder_loop(&mut ctx).await {
                     eprintln!("Reminder loop returned error: {e}");

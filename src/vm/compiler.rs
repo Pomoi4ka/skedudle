@@ -1,10 +1,6 @@
-use std::env;
 use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Write, BufReader, BufRead, BufWriter};
-use std::io;
-use std::path::Path;
-use std::iter::Peekable;
 
 use crate::vm::*;
 

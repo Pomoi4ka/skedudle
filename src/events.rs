@@ -154,7 +154,7 @@ pub async fn send_start(ctx: EventCtx<'_>) {
           }))).await;
 }
 
-pub async fn handle_event(ctx: &mut Scheduler<'_>, resp: Event) -> Result<(), Error> {
+pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error> {
     match resp {
         Event::Callback(chat, message_id, handler) => {
             let handle = match ctx.db.lock().await
@@ -269,7 +269,7 @@ pub async fn handle_event(ctx: &mut Scheduler<'_>, resp: Event) -> Result<(), Er
             ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
         },
         Event::RunUserProgram(chat, program) => {
-
+            ctx.mw.send((chat, program)).await?;
         },
     }
     Ok(())
