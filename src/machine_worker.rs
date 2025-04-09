@@ -79,6 +79,7 @@ pub struct MachineWorker {
     externs: HashMap<&'static str, ExternFn>,
     sched: Sender<Request>,
     waiting: Vec<ExternResult>,
+    procs: usize,
 }
 
 struct Proc<'a> {
@@ -111,6 +112,26 @@ impl MachineWorker {
     const PROCESS_INSTRUCTION_LIMIT: usize = 100000;
 
     pub fn new(sched: Sender<Request>) -> Self {
+
+        async fn sleep(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
+                     -> Result<(), (ChatId, String)>
+        {
+            let mut p = Proc { chat, proc: p.lock().await };
+
+            if args.is_empty() {
+                p.error(vm::RuntimeError::WrongArgumentCount)?;
+            }
+
+            match args.pop() {
+                Some(Primitive::Integer(n)) => {
+                    tokio::time::sleep(Duration::new(n as u64, 0)).await;
+                },
+                _ => {}
+            }
+            p.push(Primitive::Null)?;
+            Ok(())
+        }
+
         async fn foo(sched: Sender<Request>, chat: ChatId, p: Process, _: Vec<Primitive>)
                      -> Result<(), (ChatId, String)>
         {
@@ -122,9 +143,11 @@ impl MachineWorker {
             Ok(())
         }
         Self {
+            procs: 0,
             sched,
             externs: HashMap::from([
-                ("foo", CallableExtern::new(|a, b, c, d| foo(a, b, c, d).boxed()))
+                ("foo", CallableExtern::new(|a, b, c, d| foo(a, b, c, d).boxed())),
+                ("sleep", CallableExtern::new(|a, b, c, d| sleep(a, b, c, d).boxed()))
             ]),
             waiting: Vec::new(),
         }
@@ -133,7 +156,10 @@ impl MachineWorker {
     async fn execute_proc(&mut self, chat: ChatId, pc: &mut usize, process_ref: Process) -> Result<bool, vm::RuntimeError> {
         use vm::ProcessState::*;
 
-        let mut process = process_ref.lock().await;
+        let mut process = match process_ref.try_lock() {
+            Ok(process) => process,
+            Err(_) => return Ok(false)
+        };
 
         let pil = std::cmp::min(Self::MACHINE_INSTRUCTION_LIMIT - *pc, Self::PROCESS_INSTRUCTION_LIMIT);
         match process.state {
@@ -152,7 +178,10 @@ impl MachineWorker {
                     }
                 }
             },
-            Halted => return Ok(true),
+            Halted => {
+                self.procs -= 1;
+                return Ok(true)
+            },
             Waiting => {},
             Running => {}
         }
@@ -223,18 +252,23 @@ impl MachineWorker {
     pub async fn schedule(&mut self, mut rx: Receiver<(ChatId, compiler::Program)>) {
         let mut ms = Machines::new();
         loop {
-            if !self.waiting.is_empty() && ms.machines.len() == self.waiting.len() {
+            if !self.waiting.is_empty() && self.procs == self.waiting.len() {
                 tokio::select! {
-                    _ = Self::program_receiver(&mut ms, &mut rx) => {}
-                    (err, _, _) = future::select_all(&mut self.waiting) => {
+                    _ = Self::program_receiver(&mut ms, &mut rx) => {
+                        self.procs += 1;
+                    }
+                    (err, i, _) = future::select_all(&mut self.waiting) => {
                         if let Err((chat, err)) = err {
                             self.sched.send(Request::ReportError(chat, err)).await.expect("Channel should not be closed");
                         }
+                        let _ = self.waiting.swap_remove(i);
                     }
                 }
+                println!("{} {}", self.procs, self.waiting.len());
             } else {
                 if ms.machines.is_empty() || !rx.is_empty() {
                     Self::program_receiver(&mut ms, &mut rx).await;
+                    self.procs += 1;
                 }
                 self.execute_machines(&mut ms).await;
                 let mut ready = vec![];
