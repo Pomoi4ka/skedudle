@@ -107,7 +107,7 @@ pub struct Process {
     op_stack_size: usize,
     call_stack: [CallFrame; 256],
     call_stack_size: usize,
-    program: Program,
+    pub program: Program,
     // TODO: process should have strings at runtime.
     lists: HashMap<u32, Vec<Primitive>>,
     frames: Vec<[Primitive; 256]>,

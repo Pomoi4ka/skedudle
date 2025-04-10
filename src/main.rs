@@ -132,7 +132,8 @@ impl CommandEnums {
                     };
                     match compiler::Program::compile(HashMap::from([
                         ("foo", 1),
-                        ("sleep", 2)
+                        ("sleep", 2),
+                        ("send_message", 3)
                     ]), &program) {
                         Ok(program) => {
                             ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?;

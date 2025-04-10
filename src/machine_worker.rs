@@ -2,7 +2,7 @@ use crate::*;
 use std::pin::Pin;
 use std::sync::Arc;
 use vm::types::Primitive;
-use futures::{Future, FutureExt, future::{self, TryMaybeDone, try_maybe_done}};
+use futures::{Future, FutureExt, future};
 use tokio::sync::MutexGuard;
 use futures::poll;
 use futures::task::Poll::{Ready, Pending};
@@ -105,6 +105,14 @@ impl Proc<'_> {
             Err(err) => self.error(err)
         }
     }
+
+    fn get_string(&self, p: Primitive) -> Option<&String> {
+        if let Primitive::String(id) = p {
+            Some(&self.proc.program.strings[id as usize])
+        } else {
+            None
+        }
+    }
 }
 
 impl MachineWorker {
@@ -112,6 +120,27 @@ impl MachineWorker {
     const PROCESS_INSTRUCTION_LIMIT: usize = 100000;
 
     pub fn new(sched: Sender<Request>) -> Self {
+
+        async fn send_message(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
+                    -> Result<(), (ChatId, String)>
+        {
+            let mut p = Proc { chat, proc: p.lock().await };
+            
+            if args.is_empty() {
+                p.error(vm::RuntimeError::WrongArgumentCount)?;
+            }
+            
+            match args.pop() {
+                Some(s @ Primitive::String(_)) => {
+                    if let Some(string) = p.get_string(s) {
+                        sched.send(Request::SendMessage(chat, string.to_owned())).await.unwrap();
+                    }
+                },
+                _ => {}
+            }
+            p.push(Primitive::Null)?;
+            Ok(())
+        }
 
         async fn sleep(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
                      -> Result<(), (ChatId, String)>
@@ -147,7 +176,8 @@ impl MachineWorker {
             sched,
             externs: HashMap::from([
                 ("foo", CallableExtern::new(|a, b, c, d| foo(a, b, c, d).boxed())),
-                ("sleep", CallableExtern::new(|a, b, c, d| sleep(a, b, c, d).boxed()))
+                ("sleep", CallableExtern::new(|a, b, c, d| sleep(a, b, c, d).boxed())),
+                ("send_message", CallableExtern::new(|a, b, c, d| send_message(a, b, c, d).boxed()))
             ]),
             waiting: Vec::new(),
         }
@@ -264,7 +294,6 @@ impl MachineWorker {
                         let _ = self.waiting.swap_remove(i);
                     }
                 }
-                println!("{} {}", self.procs, self.waiting.len());
             } else {
                 if ms.machines.is_empty() || !rx.is_empty() {
                     Self::program_receiver(&mut ms, &mut rx).await;
