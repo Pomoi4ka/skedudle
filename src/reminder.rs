@@ -176,14 +176,21 @@ impl<'a> ReminderCtx<'a> {
                           Reminders(page, from_menu)) =>
             {
                 let kbt = update.typ();
+                let nelems;
                 let (title, noents) = match kbt {
-                    KeyboardType::ActiveReminders => ("📄 Active Reminders:", "No active reminders"),
-                    KeyboardType::Reminders => ("📄 Reminders:", "No reminders"),
-                    KeyboardType::Counters => ("📄 Counters:", "No counters"),
+                    KeyboardType::ActiveReminders => {
+                        nelems = self.get_active_reminders_count(chat_id).await?;
+                        ("📄 Active Reminders:", "No active reminders")},
+                    KeyboardType::Reminders => {
+                        nelems = self.get_reminders_count(chat_id) as u64;
+                        ("📄 Reminders:", "No reminders")},
+                    KeyboardType::Counters => {
+                        nelems = self.get_counter_count(chat_id).await?;
+                        ("📄 Counters:", "No counters")},
                     _ => unreachable!()
                 };
 
-                if self.get_active_reminders_count(chat_id).await? > 0 {
+                if nelems > 0 {
                     if from_menu {
                         self.edit_message_text(chat_id, msg_id, title).await?;
                     }
@@ -272,6 +279,10 @@ impl<'a> ReminderCtx<'a> {
             .collect::<Vec<_>>())
     }
 
+    fn get_reminders_count(&self, chat: ChatId) -> usize {
+        self.reminders.iter().filter(|x| x.chat == chat).count()
+    }
+
     pub async fn get_keyboard(&self, chat: ChatId, page: u64, kbt: KeyboardType) -> Vec<Vec<(String, Value)>> {
         let (total_pages, buttons, page_name) = match kbt {
             KeyboardType::ActiveReminders => {
@@ -293,8 +304,8 @@ impl<'a> ReminderCtx<'a> {
                  ).unwrap_or(vec![]), "page_active")
             },
             KeyboardType::Reminders => {
-                let total_pages = (self.reminders.iter().filter(|x| x.chat == chat).count()
-                                   + REMINDER_PAGE_SIZE as usize - 1) as u64 / REMINDER_PAGE_SIZE;
+                let total_pages = (self.get_reminders_count(chat) + REMINDER_PAGE_SIZE as usize - 1)
+                    as u64 / REMINDER_PAGE_SIZE;
                 if total_pages == 0 {
                     return vec![vec![]];
                 }
