@@ -184,7 +184,8 @@ async fn remind_subscribers(sched: &Vec<String>, ctx: &ReminderCtx<'_>) -> Resul
         .collect::<Vec<_>>();
     for chat in chats {
         for s in sched {
-            ctx.send_message(ChatId(chat), &s).await?;
+            // Ignore errors in case when user blocked the bot
+            let _ = ctx.send_message(ChatId(chat), &s).await;
         }
     }
     Ok(())
