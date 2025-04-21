@@ -6,6 +6,7 @@ use futures::{Future, FutureExt, future};
 use tokio::sync::MutexGuard;
 use futures::poll;
 use futures::task::Poll::{Ready, Pending};
+use std::collections::HashSet;
 
 // TODO: make machines restore their state
 
@@ -100,7 +101,7 @@ impl Drop for SwitchCtx<'_> {
 
 impl<'a> SwitchCtx<'a> {
     async fn new(chat: ChatId, proc: &'a Process) -> Self {
-        let mut proc = proc.lock().await;
+        let proc = proc.lock().await;
         Self {chat, proc}
     }
 
@@ -116,12 +117,41 @@ impl<'a> SwitchCtx<'a> {
         }
     }
 
-    fn get_string(&self, p: Primitive) -> Option<&String> {
-        if let Primitive::String(id) = p {
-            Some(&self.proc.program.strings[id as usize])
-        } else {
-            None
+    fn _primitive_to_string_helper(&self, p: Primitive, vl: &mut HashSet<u32>) -> String {
+        use Primitive::*;
+        match p {
+            Integer(i) => format!("{i}"),
+            Float(i) => format!("{i}"),
+            String(n) => self.get_string(n).to_owned(),
+            Size(s) => format!("<function$0x{s:0<4x}>"),
+            List(i) => {
+                if vl.contains(&i) {
+                    return "[...]".to_owned()
+                }
+                let mut result = "[".to_string();
+
+                if let Some(list) = self.proc.lists.get(&i) {
+                    vl.insert(i);
+                    list.iter().enumerate().for_each(|(i, &p)| {
+                        if i > 0 {result += ", "}
+                        result += &self._primitive_to_string_helper(p, vl);
+                    });
+                    vl.remove(&i);
+                }
+                result += "]";
+                result
+            }
+            _ => "".to_owned()
         }
+    }
+
+    fn primitive_to_string(&self, p: Primitive) -> String {
+        let mut visited_lists = HashSet::new();
+        self._primitive_to_string_helper(p, &mut visited_lists)
+    }
+
+    fn get_string(&self, id: u32) -> &String {
+        &self.proc.program.strings[id as usize]
     }
 }
 
@@ -130,7 +160,6 @@ impl MachineWorker {
     const PROCESS_INSTRUCTION_LIMIT: usize = 100000;
 
     pub fn new(sched: Sender<Request>) -> Self {
-
         async fn send_message(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
                     -> Result<(), (ChatId, String)>
         {
@@ -140,14 +169,11 @@ impl MachineWorker {
                 p.error(vm::RuntimeError::WrongArgumentCount)?;
             }
 
-            match args.pop() {
-                Some(s @ Primitive::String(_)) => {
-                    if let Some(string) = p.get_string(s) {
-                        sched.send(Request::SendMessage(chat, string.to_owned())).await.unwrap();
-                    }
-                },
-                _ => {}
+            let mut buffer = String::new();
+            while let Some(arg) = args.pop() {
+                buffer += &p.primitive_to_string(arg);
             }
+            sched.send(Request::SendMessage(chat, buffer.clone())).await.unwrap();
             p.push(Primitive::Null)?;
             Ok(())
         }
@@ -171,21 +197,10 @@ impl MachineWorker {
             Ok(())
         }
 
-        async fn foo(sched: Sender<Request>, chat: ChatId, p: Process, _: Vec<Primitive>)
-                     -> Result<(), (ChatId, String)>
-        {
-            let mut p = SwitchCtx::new(chat, &p).await;
-
-            println!("We are in external!");
-            sched.send(Request::SendMessage(chat, "Hello from foo!".to_owned())).await.unwrap();
-            p.push(Primitive::Null)?;
-            Ok(())
-        }
         Self {
             procs: 0,
             sched,
             externs: HashMap::from([
-                ("foo", CallableExtern::new(|a, b, c, d| foo(a, b, c, d).boxed())),
                 ("sleep", CallableExtern::new(|a, b, c, d| sleep(a, b, c, d).boxed())),
                 ("send_message", CallableExtern::new(|a, b, c, d| send_message(a, b, c, d).boxed()))
             ]),
