@@ -82,18 +82,28 @@ pub struct MachineWorker {
     procs: usize,
 }
 
-struct Proc<'a> {
+struct SwitchCtx<'a> {
     chat: ChatId,
     proc: MutexGuard<'a, vm::Process>,
 }
 
-impl Drop for Proc<'_> {
+impl Drop for SwitchCtx<'_> {
     fn drop(&mut self) {
-        self.proc.state = vm::ProcessState::Ready;
+        use vm::ProcessState::*;
+        self.proc.state = match &self.proc.state {
+            Waiting => Ready,
+            Halted => Halted,
+            other => *other
+        }
     }
 }
 
-impl Proc<'_> {
+impl<'a> SwitchCtx<'a> {
+    async fn new(chat: ChatId, proc: &'a Process) -> Self {
+        let mut proc = proc.lock().await;
+        Self {chat, proc}
+    }
+
     fn error(&mut self, err: vm::RuntimeError) -> Result<(), (ChatId, String)> {
         self.proc.state = vm::ProcessState::Halted;
         Err((self.chat, format!("{err}\nStacktrace:\n{}", self.proc.stack_trace())))
@@ -124,12 +134,12 @@ impl MachineWorker {
         async fn send_message(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
                     -> Result<(), (ChatId, String)>
         {
-            let mut p = Proc { chat, proc: p.lock().await };
-            
+            let mut p = SwitchCtx::new(chat, &p).await;
+
             if args.is_empty() {
                 p.error(vm::RuntimeError::WrongArgumentCount)?;
             }
-            
+
             match args.pop() {
                 Some(s @ Primitive::String(_)) => {
                     if let Some(string) = p.get_string(s) {
@@ -145,7 +155,7 @@ impl MachineWorker {
         async fn sleep(sched: Sender<Request>, chat: ChatId, p: Process, mut args: Vec<Primitive>)
                      -> Result<(), (ChatId, String)>
         {
-            let mut p = Proc { chat, proc: p.lock().await };
+            let mut p = SwitchCtx::new(chat, &p).await;
 
             if args.is_empty() {
                 p.error(vm::RuntimeError::WrongArgumentCount)?;
@@ -164,7 +174,7 @@ impl MachineWorker {
         async fn foo(sched: Sender<Request>, chat: ChatId, p: Process, _: Vec<Primitive>)
                      -> Result<(), (ChatId, String)>
         {
-            let mut p = Proc { chat, proc: p.lock().await };
+            let mut p = SwitchCtx::new(chat, &p).await;
 
             println!("We are in external!");
             sched.send(Request::SendMessage(chat, "Hello from foo!".to_owned())).await.unwrap();
