@@ -228,7 +228,7 @@ impl Error for CompileError {}
 #[derive(Debug)]
 pub enum AssemblerError {
     IoError(std::io::Error),
-    String(String)
+    String(String),
 }
 
 impl std::fmt::Display for AssemblerError {
@@ -250,6 +250,18 @@ impl From<std::io::Error> for AssemblerError {
 impl From<&str> for AssemblerError {
     fn from(e: &str) -> Self {
         Self::String(e.to_owned())
+    }
+}
+
+impl From<String> for AssemblerError {
+    fn from(e: String) -> Self {
+        Self::String(e)
+    }
+}
+
+impl From<std::string::FromUtf8Error> for AssemblerError {
+    fn from(e: std::string::FromUtf8Error) -> Self {
+        Self::String(format!("{e}"))
     }
 }
 
@@ -282,3 +294,54 @@ impl From<ParseError> for CompilerError {
         Self::ParseError(ce)
     }
 }
+
+pub enum RuntimeError {
+    Unimplemented,
+    CallStackOverflow,
+    StackUnderflow,
+    StackOverflow,
+    InvalidInstruction,
+    InvalidOperand,
+    InvalidExtern(u32),
+    LinkageFailure(String),
+    InvalidListIndex,
+    WrongArgumentCount,
+    InvalidArgument,
+    InvalidCall,
+    InvalidFunction,
+    UnknownMethod,
+    DivisionByZero,
+    IndexOutOfBounds
+}
+
+impl std::fmt::Debug for RuntimeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+        write!(f, "{self}")
+    }
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+        use RuntimeError::*;
+        match self {
+            Unimplemented => write!(f, "Unimplemented"),
+            CallStackOverflow => write!(f, "Call stack overflow"),
+            IndexOutOfBounds => write!(f, "Index out of bounds"),
+            StackUnderflow => write!(f, "Stack underflow"),
+            StackOverflow => write!(f, "Stack overflow"),
+            InvalidInstruction => write!(f, "Invalid instruction"),
+            InvalidListIndex => write!(f, "Invalid list index"),
+            InvalidOperand => write!(f, "Invalid operand"),
+            InvalidExtern(e) => write!(f, "Invalid extern id: {e}"),
+            LinkageFailure(e) => write!(f, "Linkage failure: {e} not found"),
+            WrongArgumentCount => write!(f, "Wrong argument count"),
+            InvalidCall => write!(f, "Invalid function call"),
+            InvalidArgument => write!(f, "Invalid argument"),
+            InvalidFunction => write!(f, "Invalid function"),
+            UnknownMethod => write!(f, "Unknown method"),
+            DivisionByZero => write!(f, "Division by zero"),
+        }
+    }
+}
+
+impl Error for RuntimeError {}

@@ -1,6 +1,4 @@
-use std::error::Error;
-use std::fs::File;
-use std::io::{Read, Write, BufRead, Bytes};
+use std::io::{Read, Write, BufRead};
 
 use crate::vm::*;
 use crate::vm::errors::*;
@@ -1524,7 +1522,7 @@ impl<'a> Compiler<'a> {
 }
 
 impl Program {
-    fn from_blob(mut blob: &[u8]) -> Result<Self, Box<dyn Error>> {
+    fn from_blob(mut blob: &[u8]) -> Result<Self, AssemblerError> {
         let insts_len = {
             let mut buf: [u8; 4] = [42; 4];
             blob.read_exact(&mut buf)?;
@@ -1535,8 +1533,8 @@ impl Program {
             (0..insts_len).map(|_| -> Result<Inst, _> {
                 let mut inst: [u8; 6] = [42; 6];
                 blob.read_exact(&mut inst)?;
-                Inst::from_bytes(inst)
-            }).collect::<Result<Vec<Inst>, _>>()?
+                Ok(Inst::from_bytes(inst)?)
+            }).collect::<Result<Vec<Inst>, AssemblerError>>()?
         };
 
         let strings_len = {
@@ -1554,7 +1552,7 @@ impl Program {
                 string.resize(len as usize, 42);
                 blob.read_exact(&mut string)?;
                 Ok(String::from_utf8(string)?)
-            }).collect::<Result<Vec<String>, Box<dyn Error>>>()?
+            }).collect::<Result<Vec<String>, AssemblerError>>()?
         };
 
         let externs_len = {
@@ -1570,11 +1568,11 @@ impl Program {
                 blob.read_exact(&mut id)?;
                 blob.read_exact(&mut len)?;
                 let len = u16::from_le_bytes(len);
-                let mut string = Vec::new();
+                let mut string = vec![];
                 string.resize(len as usize, 42);
                 blob.read_exact(&mut string)?;
                 Ok((u16::from_le_bytes(id) as u32, String::from_utf8(string)?))
-            }).collect::<Result<HashMap<u32, String>, Box<dyn Error>>>()?
+            }).collect::<Result<HashMap<u32, String>, AssemblerError>>()?
         };
 
         Ok(Self {
