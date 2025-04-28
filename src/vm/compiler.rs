@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fs::File;
-use std::io::{Read, Write, BufReader, BufRead};
+use std::io::{Read, Write, BufRead, Bytes};
 
 use crate::vm::*;
 use crate::vm::errors::*;
@@ -1524,44 +1524,42 @@ impl<'a> Compiler<'a> {
 }
 
 impl Program {
-    fn from_file(name: &str) -> Result<Self, Box<dyn Error>> {
-        let mut file = BufReader::new(File::open(name)?);
-        file.read_line(&mut String::new())?; // Shebang
+    fn from_blob(mut blob: &[u8]) -> Result<Self, Box<dyn Error>> {
         let insts_len = {
             let mut buf: [u8; 4] = [42; 4];
-            file.read_exact(&mut buf)?;
+            blob.read_exact(&mut buf)?;
             u32::from_le_bytes(buf)
         };
 
         let insts = {
             (0..insts_len).map(|_| -> Result<Inst, _> {
                 let mut inst: [u8; 6] = [42; 6];
-                file.read_exact(&mut inst)?;
+                blob.read_exact(&mut inst)?;
                 Inst::from_bytes(inst)
             }).collect::<Result<Vec<Inst>, _>>()?
         };
 
         let strings_len = {
             let mut buf: [u8; 4] = [42; 4];
-            file.read_exact(&mut buf)?;
+            blob.read_exact(&mut buf)?;
             u32::from_le_bytes(buf)
         };
 
         let strings = {
             (0..strings_len).map(|_| -> Result<String, _> {
                 let mut len: [u8; 2] = [42; 2];
-                file.read_exact(&mut len)?;
+                blob.read_exact(&mut len)?;
                 let len = u16::from_le_bytes(len);
                 let mut string = Vec::new();
                 string.resize(len as usize, 42);
-                file.read_exact(&mut string)?;
+                blob.read_exact(&mut string)?;
                 Ok(String::from_utf8(string)?)
             }).collect::<Result<Vec<String>, Box<dyn Error>>>()?
         };
 
         let externs_len = {
             let mut buf: [u8; 4] = [42; 4];
-            file.read_exact(&mut buf)?;
+            blob.read_exact(&mut buf)?;
             u32::from_le_bytes(buf)
         };
 
@@ -1569,12 +1567,12 @@ impl Program {
             (0..externs_len).map(|_| -> Result<(u32, String), _> {
                 let mut id: [u8; 2] = [42; 2];
                 let mut len: [u8; 2] = [42; 2];
-                file.read_exact(&mut id)?;
-                file.read_exact(&mut len)?;
+                blob.read_exact(&mut id)?;
+                blob.read_exact(&mut len)?;
                 let len = u16::from_le_bytes(len);
                 let mut string = Vec::new();
                 string.resize(len as usize, 42);
-                file.read_exact(&mut string)?;
+                blob.read_exact(&mut string)?;
                 Ok((u16::from_le_bytes(id) as u32, String::from_utf8(string)?))
             }).collect::<Result<HashMap<u32, String>, Box<dyn Error>>>()?
         };
