@@ -825,7 +825,7 @@ impl Expr {
         Ok(lhs)
     }
 
-    pub fn parse(s: &str) -> Result<Self, ParseError> {
+    fn parse(s: &str) -> Result<Self, ParseError> {
         let mut tokenizer = Tokenizer::new(s);
         Ok(Expr {expr: ExprType::Block ({
             let mut stmts = vec![];
@@ -1842,9 +1842,9 @@ impl Program {
         Ok(())
     }
 
-    pub fn compile(external_scope: HashMap<&str, u32>, e: &Expr) -> Result<Self, CompileError> {
+    fn compile(external_scope: HashMap<&str, u32>, e: Expr) -> Result<Self, CompileError> {
         let mut compiler = Compiler::new(&external_scope);
-        compiler.compile_expr(e)?;
+        compiler.compile_expr(&e)?;
         compiler.insts.push(Inst{op: InstOp::Ret, operand: Primitive::Null});
         if !compiler.fwd_refs.is_empty() {
             Err(compiler.error(CompileErrorType::UndefinedSymbols
@@ -1872,4 +1872,38 @@ impl Program {
             })
         }
     }
+}
+
+#[derive(Debug)]
+pub enum CompilerError {
+    ParseError(ParseError),
+    CompileError(CompileError),
+}
+
+impl Error for CompilerError {}
+
+impl std::fmt::Display for CompilerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
+        use CompilerError::*;
+        match self {
+            ParseError(pe) => write!(f, "{pe}"),
+            CompileError(ce) => write!(f, "{ce}"),
+        }
+    }
+}
+
+impl From<CompileError> for CompilerError {
+    fn from(ce: CompileError) -> Self {
+        Self::CompileError(ce)
+    }
+}
+
+impl From<ParseError> for CompilerError {
+    fn from(ce: ParseError) -> Self {
+        Self::ParseError(ce)
+    }
+}
+
+pub fn compile(program: &str, externs: HashMap<&str, u32>) -> Result<Program, CompilerError> {
+    Ok(Program::compile(externs, Expr::parse(program)?)?)
 }

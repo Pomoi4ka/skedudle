@@ -45,7 +45,8 @@ pub enum Event {
     ScheduleUnsubscribe(ChatId),
     Schedule(ChatId),
     Callback(ChatId, MessageId, u64),
-    RunUserProgram(ChatId, compiler::Program)
+    RunUserProgram(ChatId, compiler::Program),
+    AddUserProgram(ChatId, compiler::Program),
 }
 
 pub struct EventCtx<'a> {
@@ -58,7 +59,7 @@ pub struct EventCtx<'a> {
 }
 
 impl<'a> EventCtx<'a> {
-    pub async fn send_message(&self, message: String) {
+    pub async fn send_message<T: Into<String>>(&self, message: T) {
         let _ = Scheduler::wrap_retry(self.bot.send_message(self.chat.id, message)).await;
     }
 }
@@ -107,7 +108,7 @@ pub async fn remind(ctx: EventCtx<'_>) {
         ["at", time, "every", period, ..]        => add_reminder_at(ctx, time, Some(period)).await,
         ["at", time, ..]                         => add_reminder_at(ctx, time, None).await,
         [inv, ..] => ctx.send_message(format!("❌ Invalid syntax: {inv}")).await,
-        [] => ctx.send_message("⚠ Event syntax: at <time> <message> | after <duration> <message>".to_string()).await,
+        [] => ctx.send_message("⚠ Event syntax: at <time> <message> | after <duration> <message>").await,
     }
 }
 
@@ -125,7 +126,7 @@ pub async fn new_counter(ctx: EventCtx<'_>) {
                     })
             ).await.unwrap(),
         [] => {
-            let _ = ctx.send_message("⚠ Counter should have at least name".to_string()).await;
+            let _ = ctx.send_message("⚠ Counter should have at least name").await;
         },
     };
 }
@@ -271,6 +272,7 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
         Event::RunUserProgram(chat, program) => {
             ctx.mw.send((chat, program)).await?;
         },
+        Event::AddUserProgram(_, _) => {}
     }
     Ok(())
 }

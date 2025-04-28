@@ -52,7 +52,8 @@ enum CommandEnums {
     Schedule,
     DismissAll,
     Start,
-    Run
+    Run,
+    Program
 }
 
 impl Commands<'_> {
@@ -70,7 +71,8 @@ impl Commands<'_> {
                 ("/schedulesubscribe",   (CommandEnums::ScheduleSubscribe,    "Subscribe for schedule updates")),
                 ("/scheduleunsubscribe", (CommandEnums::ScheduleUnsubscribe,  "Unsubscribe for schedule updates")),
                 ("/schedule",            (CommandEnums::Schedule,             "Send current schedule")),
-                ("/run",                 (CommandEnums::Run,                  "Run program")),
+                ("/run",                 (CommandEnums::Run,                  "Compile and run program")),
+                ("/program",             (CommandEnums::Program,              "Compile and save the program")),
             ])
         })
     }
@@ -106,6 +108,11 @@ async fn callback(bot: Bot, q: CallbackQuery, tx: Sender<Event>) -> Result<(), E
 
 impl CommandEnums {
     async fn run(&self, ctx: EventCtx<'_>) -> Result<(), Error> {
+        let externs = HashMap::from([
+            ("sleep", 2),
+            ("send_message", 3)
+        ]);
+
         Ok(match self {
             Self::Start               => send_start(ctx).await,
             Self::Reminders           => ctx.tx.send(Event::Reminders(ctx.chat.id)).await?,
@@ -121,28 +128,24 @@ impl CommandEnums {
             Self::ScheduleUnsubscribe => schedule_unsubscribe(ctx).await,
             Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await?,
             Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await?,
+            Self::Program             => {
+                if let Some(program) = ctx.program {
+                    match compiler::compile(program, externs) {
+                        Ok(program) => ctx.tx.send(Event::AddUserProgram(ctx.chat.id, program)).await?,
+                        Err(err) => ctx.send_message(format!("{err}")).await,
+                    }
+                } else {
+                    ctx.send_message("No program is provided").await;
+                }
+            },
             Self::Run                 => {
                 if let Some(program) = ctx.program {
-                    let program = match compiler::Expr::parse(program) {
-                        Ok(program) => program,
-                        Err(err) => {
-                            ctx.send_message(format!("{err}")).await;
-                            return Ok(())
-                        }
-                    };
-                    match compiler::Program::compile(HashMap::from([
-                        ("foo", 1),
-                        ("sleep", 2),
-                        ("send_message", 3)
-                    ]), &program) {
-                        Ok(program) => {
-                            ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?;
-                        },
-                        Err(err) => {
-                            ctx.send_message(format!("{err}")).await;
-                            return Ok(())
-                        }
+                    match compiler::compile(&program, externs) {
+                        Ok(program) => ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?,
+                        Err(err) => ctx.send_message(format!("{err}")).await
                     }
+                } else {
+                    ctx.send_message("No program is provided").await;
                 }
             },
         })
@@ -326,6 +329,12 @@ BEGIN
     );
     DELETE FROM MessageButtons WHERE deleted_at <= datetime('now', '-1 minute');
 END;
+
+CREATE TABLE IF NOT EXISTS Programs (
+    chat INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    bytecode BLOB,
+    PRIMARY KEY (chat, message_id));
 ")?;
     Ok(c)
 }
