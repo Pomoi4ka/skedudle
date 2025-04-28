@@ -46,7 +46,7 @@ pub enum Event {
     Schedule(ChatId),
     Callback(ChatId, MessageId, u64),
     RunUserProgram(ChatId, compiler::Program),
-    AddUserProgram(ChatId, compiler::Program),
+    AddUserProgram(ChatId, MessageId, compiler::Program),
 }
 
 pub struct EventCtx<'a> {
@@ -55,7 +55,8 @@ pub struct EventCtx<'a> {
     pub tx: &'a Sender<Event>,
     pub args: Vec<&'a str>,
     pub commands: &'a Commands<'a>,
-    pub program: Option<&'a str>
+    pub program: Option<String>,
+    pub message: Message
 }
 
 impl<'a> EventCtx<'a> {
@@ -272,8 +273,18 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
         Event::RunUserProgram(chat, program) => {
             ctx.mw.send((chat, program)).await?;
         },
-        Event::AddUserProgram(chat, program) => {
-            todo!()
+        Event::AddUserProgram(chat, message_id, program) => {
+            match program.to_blob() {
+                Ok(blob) => {
+                    ctx.db.lock().await
+                        .execute("INSERT INTO Programs (chat, message_id, bytecode) VALUES (?1, ?2, ?3)",
+                                 params![chat.0, message_id.0, blob])?;
+                    ctx.send_message(chat, format!("Added new program with id: {message_id}")).await?;
+                },
+                Err(err) => {
+                    ctx.send_message(chat, format!("Assembler Error: {err}")).await?;
+                }
+            }
         }
     }
     Ok(())

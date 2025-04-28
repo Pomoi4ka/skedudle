@@ -1,4 +1,4 @@
-use std::io::{Read, Write, BufRead};
+use std::io::{Read, Write};
 
 use crate::vm::*;
 use crate::vm::errors::*;
@@ -1580,7 +1580,7 @@ impl Program {
         })
     }
 
-    fn to_blob(&self) -> Result<Vec<u8>, AssemblerError> {
+    pub fn to_blob(&self) -> Result<Vec<u8>, AssemblerError> {
         let mut buf = vec![];
 
         buf.write(&(self.insts.len() as u32).to_le_bytes())?;

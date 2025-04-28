@@ -129,9 +129,9 @@ impl CommandEnums {
             Self::Schedule            => ctx.tx.send(Event::Schedule(ctx.chat.id)).await?,
             Self::DismissAll          => ctx.tx.send(Event::DismissAll(ctx.chat.id)).await?,
             Self::Program             => {
-                if let Some(program) = ctx.program {
-                    match compiler::compile(program, externs) {
-                        Ok(program) => ctx.tx.send(Event::AddUserProgram(ctx.chat.id, program)).await?,
+                if let Some(ref program) = ctx.program {
+                    match compiler::compile(&program, externs) {
+                        Ok(program) => ctx.tx.send(Event::AddUserProgram(ctx.chat.id, ctx.message.id, program)).await?,
                         Err(err) => ctx.send_message(format!("{err}")).await,
                     }
                 } else {
@@ -139,7 +139,7 @@ impl CommandEnums {
                 }
             },
             Self::Run                 => {
-                if let Some(program) = ctx.program {
+                if let Some(ref program) = ctx.program {
                     match compiler::compile(&program, externs) {
                         Ok(program) => ctx.tx.send(Event::RunUserProgram(ctx.chat.id, program)).await?,
                         Err(err) => ctx.send_message(format!("{err}")).await
@@ -165,7 +165,8 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
              })
              .map(|e| e.text())
              .next())
-        .flatten();
+        .flatten()
+        .map(|x| x.to_owned());
 
     let command_ctx = EventCtx {
         bot,
@@ -174,6 +175,7 @@ async fn text_message(bot: Bot, chat: Chat, commands: Arc<Commands<'_>>, tx: Sen
         args,
         commands: &commands,
         program,
+        message
     };
     match command.chars().next() {
         Some('/') => {
