@@ -1,8 +1,9 @@
 use std::error::Error;
 use std::fs::File;
-use std::io::{Read, Write, BufReader, BufRead, BufWriter};
+use std::io::{Read, Write, BufReader, BufRead};
 
 use crate::vm::*;
+use crate::vm::errors::*;
 
 // TODO: Closures?
 
@@ -78,94 +79,8 @@ impl Expr {
     }
 }
 
-enum ParseErrorType {
-    ExpectedButGotStrings{expected: &'static str, got: &'static str},
-    ExpectedButGot{expected: Vec<OwnedToken>, got: OwnedToken},
-    UnclosedString,
-    InvalidInteger,
-    InvalidFloat,
-    Unimplemented,
-    UnknownChar(char),
-}
-
-pub struct ParseError {
-    typ: ParseErrorType,
-    line: u32,
-    col: u32,
-}
-
-impl std::fmt::Debug for ParseError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        write!(f, "{self}")
-    }
-}
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        use ParseErrorType::*;
-        write!(f, "Parsing Error:{}:{}: ", self.line + 1, self.col + 1)?;
-        match &self.typ {
-            Unimplemented => write!(f, "Unimplemented"),
-            UnclosedString => write!(f, "unclosed \""),
-            InvalidInteger => write!(f, "invalid integer"),
-            InvalidFloat => write!(f, "invalid float"),
-            UnknownChar(c) => write!(f, "unknown char {c}"),
-            ExpectedButGotStrings{expected, got} => {
-                write!(f, "Expected {expected}, but got {got}")
-            },
-            ExpectedButGot{expected, got} => {
-                let mut exps = String::new();
-                for (i, e) in expected.iter().enumerate() {
-                    if i > 0 && i == expected.len() - 1 { exps.push_str(" or ") }
-                    else if i > 0 { exps.push_str(", ") }
-                    exps.push_str(&format!("{e}"));
-                }
-                write!(f, "Expected {exps}, but got {got}")
-            },
-        }
-    }
-}
-
-impl Error for ParseError {}
-
-enum OwnedToken {
-    Semicolon,
-    OpenParen,
-    CloseParen,
-    OpenBrace,
-    CloseBrace,
-    OpenBracket,
-    CloseBracket,
-    StringLiteral,
-    Name,
-    Number,
-    FNumber,
-    Plus,
-    Minus,
-    ExMark,
-    Asterisk,
-    Slash,
-    Comma,
-    Dot,
-    Eq,
-    ExEq,
-    LessThan,
-    GreaterThan,
-    LtEq,
-    GtEq,
-    PlusEq,
-    MinusEq,
-    PercEq,
-    DoubleEq,
-    DoubleAmp,
-    DoubleBar,
-    SlashEq,
-    Percent,
-    End
-}
-
 #[derive(Debug)]
-enum Token<'a> {
+pub enum Token<'a> {
     Semicolon,
     OpenParen,
     CloseParen,
@@ -201,90 +116,9 @@ enum Token<'a> {
     End
 }
 
-impl Token<'_> {
-    fn to_owned(&self) -> OwnedToken {
-        use Token::*;
-        match self {
-            Semicolon => OwnedToken::Semicolon,
-            OpenParen => OwnedToken::OpenParen,
-            CloseParen => OwnedToken::CloseParen,
-            OpenBrace => OwnedToken::OpenBrace,
-            CloseBrace => OwnedToken::CloseBrace,
-            OpenBracket => OwnedToken::OpenBracket,
-            CloseBracket => OwnedToken::CloseBracket,
-            StringLiteral(_) => OwnedToken::StringLiteral,
-            Name(_) => OwnedToken::Name,
-            Number(_) => OwnedToken::Number,
-            FNumber(_) => OwnedToken::FNumber,
-            Plus => OwnedToken::Plus,
-            Minus => OwnedToken::Minus,
-            ExMark => OwnedToken::ExMark,
-            Asterisk => OwnedToken::Asterisk,
-            Slash => OwnedToken::Slash,
-            SlashEq => OwnedToken::SlashEq,
-            Comma => OwnedToken::Comma,
-            Dot => OwnedToken::Dot,
-            Eq => OwnedToken::Eq,
-            ExEq => OwnedToken::ExEq,
-            LessThan => OwnedToken::LessThan,
-            GreaterThan => OwnedToken::GreaterThan,
-            LtEq => OwnedToken::LtEq,
-            GtEq => OwnedToken::GtEq,
-            PlusEq => OwnedToken::PlusEq,
-            MinusEq => OwnedToken::MinusEq,
-            PercEq => OwnedToken::PercEq,
-            DoubleEq => OwnedToken::DoubleEq,
-            DoubleBar => OwnedToken::DoubleBar,
-            DoubleAmp => OwnedToken::DoubleAmp,
-            Percent => OwnedToken::Percent,
-            End => OwnedToken::End,
-        }
-    }
-}
-
 impl<'a> PartialEq for Token<'a> {
     fn eq(&self, other: &Token<'a>) -> bool {
         std::mem::discriminant(other) == std::mem::discriminant(self)
-    }
-}
-
-impl std::fmt::Display for OwnedToken {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        match self {
-            Self::OpenParen        => write!(f, "`(`"),
-            Self::CloseParen       => write!(f, "`)`"),
-            Self::OpenBrace        => write!(f, "`{{`"),
-            Self::CloseBrace       => write!(f, "`}}`"),
-            Self::OpenBracket      => write!(f, "`[`"),
-            Self::CloseBracket     => write!(f, "`]`"),
-            Self::Name             => write!(f, "name"),
-            Self::Number           => write!(f, "int"),
-            Self::FNumber          => write!(f, "float"),
-            Self::StringLiteral    => write!(f, "string"),
-            Self::Plus             => write!(f, "`+`"),
-            Self::Minus            => write!(f, "`-`"),
-            Self::ExMark           => write!(f, "`!`"),
-            Self::Asterisk         => write!(f, "`*`"),
-            Self::DoubleBar        => write!(f, "`||`"),
-            Self::DoubleAmp        => write!(f, "`&&`"),
-            Self::DoubleEq         => write!(f, "`==`"),
-            Self::LessThan         => write!(f, "`<`"),
-            Self::GreaterThan      => write!(f, "`>`"),
-            Self::PlusEq           => write!(f, "`+=`"),
-            Self::MinusEq          => write!(f, "`-=`"),
-            Self::PercEq           => write!(f, "`%=`"),
-            Self::Eq               => write!(f, "`=`"),
-            Self::ExEq             => write!(f, "`!=`"),
-            Self::LtEq             => write!(f, "`<=`"),
-            Self::GtEq             => write!(f, "`>=`"),
-            Self::Slash            => write!(f, "`/`"),
-            Self::SlashEq          => write!(f, "`/=`"),
-            Self::Percent          => write!(f, "`%`"),
-            Self::Comma            => write!(f, "`,`"),
-            Self::Dot              => write!(f, "`.`"),
-            Self::Semicolon        => write!(f, "`;`"),
-            Self::End              => write!(f, "end"),
-        }
     }
 }
 
@@ -908,63 +742,6 @@ struct Compiler<'a> {
     function_stack: Vec<String>,
     loc: (u32, u32),
 }
-
-enum CompileErrorType {
-    Unimplemented,
-    FunctionRedef(String, (u32, u32)),
-    NotAnExpression,
-    BreakNotInLoop,
-    ContinueNotInLoop,
-    ContinueIsNotAnExpr,
-    BreakIsNotAnExpr,
-    ReturnIsNotAnExpr,
-    BadFunctionDecl,
-    UndefinedSymbols(Vec<String>),
-    BadMemberType,
-    InvalidLValue(Expr),
-    NoValue,
-    NoElseBranch,
-}
-
-pub struct CompileError {
-    typ: CompileErrorType,
-    line: u32,
-    col: u32,
-}
-
-impl std::fmt::Debug for CompileError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        write!(f, "{self}")
-    }
-}
-
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        use CompileErrorType::*;
-        write!(f, "Compile Error:{}:{}: ", self.line + 1, self.col + 1)?;
-        match &self.typ {
-            Unimplemented => write!(f, "Unimplemented"),
-            FunctionRedef(func, (line, col)) => write!(f, "Function `{func}` already defined in this scope at <source>:{}:{}", line + 1, col + 1),
-            NotAnExpression => write!(f, "Not an expression"),
-            BreakNotInLoop => write!(f, "`break` not in loop"),
-            ContinueNotInLoop => write!(f, "`continue` not in loop"),
-            BreakIsNotAnExpr => write!(f, "`break` is not an expression"),
-            ContinueIsNotAnExpr => write!(f, "`continue` is not an expression"),
-            ReturnIsNotAnExpr => write!(f, "`return` is not an expression"),
-            NoElseBranch => write!(f, "`else` branch should be provided to use `if` as expression"),
-            NoValue => write!(f, "Expression has no value"),
-            InvalidLValue(e) => write!(f, "Invalid lvalue: {e:?}"),
-            BadMemberType => write!(f, "Object members can be obtained only through their names"),
-            BadFunctionDecl => write!(f, "Bad function declaration"),
-            UndefinedSymbols(syms) =>
-                Ok(syms.iter().map(|sym| -> Result<(), _> {
-                    write!(f, "{sym} is not defined\n")
-                }).collect::<Result<(), _>>()?),
-        }
-    }
-}
-
-impl Error for CompileError {}
 
 impl<'a> Compiler<'a> {
     fn new(external_scope: &'a HashMap<&'a str, u32>) -> Self {
@@ -1807,39 +1584,32 @@ impl Program {
         })
     }
 
-    fn to_file(&self, name: &str) -> Result<(), Box<dyn Error>> {
-        let mut file = BufWriter::new({
-            use std::os::unix::fs::PermissionsExt;
-            let f = File::create(name)?;
-            let mut perms = f.metadata()?.permissions();
-            perms.set_mode(0o755);
-            f.set_permissions(perms)?;
-            f
-        });
-        file.write(b"#!./main\n")?;
-        file.write(&(self.insts.len() as u32).to_le_bytes())?;
+    fn to_blob(&self) -> Result<Vec<u8>, AssemblerError> {
+        let mut buf = vec![];
+
+        buf.write(&(self.insts.len() as u32).to_le_bytes())?;
         self.insts.iter()
-            .map(|x| -> Result<(), Box<dyn Error>> {
-                file.write(&x.bytes()
+            .map(|x| -> Result<(), AssemblerError> {
+                buf.write(&x.bytes()
                            .ok_or("Could not assemble instruction")?)?;
                 Ok(())
             }).collect::<Result<(), _>>()?;
-        file.write(&(self.strings.len() as u32).to_le_bytes())?;
+        buf.write(&(self.strings.len() as u32).to_le_bytes())?;
         self.strings.iter()
-            .map(|s| -> Result<(), Box<dyn Error>> {
-                file.write(&(s.len() as u16).to_le_bytes())?;
-                file.write(&s.bytes().collect::<Vec<u8>>())?;
+            .map(|s| -> Result<(), AssemblerError> {
+                buf.write(&(s.len() as u16).to_le_bytes())?;
+                buf.write(&s.bytes().collect::<Vec<u8>>())?;
                 Ok(())
             }).collect::<Result<(), _>>()?;
-        file.write(&(self.externs.len() as u32).to_le_bytes())?;
+        buf.write(&(self.externs.len() as u32).to_le_bytes())?;
         self.externs.iter()
-            .map(|(&k, v)| -> Result<(), Box<dyn Error>> {
-                file.write(&(k as u16).to_le_bytes())?;
-                file.write(&(v.len() as u16).to_le_bytes())?;
-                file.write(&v.bytes().collect::<Vec<u8>>())?;
+            .map(|(&k, v)| -> Result<(), AssemblerError> {
+                buf.write(&(k as u16).to_le_bytes())?;
+                buf.write(&(v.len() as u16).to_le_bytes())?;
+                buf.write(&v.bytes().collect::<Vec<u8>>())?;
                 Ok(())
             }).collect::<Result<(), _>>()?;
-        Ok(())
+        Ok(buf)
     }
 
     fn compile(external_scope: HashMap<&str, u32>, e: Expr) -> Result<Self, CompileError> {
@@ -1871,36 +1641,6 @@ impl Program {
                     .collect(),
             })
         }
-    }
-}
-
-#[derive(Debug)]
-pub enum CompilerError {
-    ParseError(ParseError),
-    CompileError(CompileError),
-}
-
-impl Error for CompilerError {}
-
-impl std::fmt::Display for CompilerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        use CompilerError::*;
-        match self {
-            ParseError(pe) => write!(f, "{pe}"),
-            CompileError(ce) => write!(f, "{ce}"),
-        }
-    }
-}
-
-impl From<CompileError> for CompilerError {
-    fn from(ce: CompileError) -> Self {
-        Self::CompileError(ce)
-    }
-}
-
-impl From<ParseError> for CompilerError {
-    fn from(ce: ParseError) -> Self {
-        Self::ParseError(ce)
     }
 }
 

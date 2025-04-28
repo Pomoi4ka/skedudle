@@ -4,6 +4,7 @@ use crate::{Arc, Mutex};
 
 pub mod compiler;
 pub mod types;
+pub mod errors;
 use types::*;
 use compiler::*;
 use std::collections::{HashMap, HashSet};

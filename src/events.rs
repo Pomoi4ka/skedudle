@@ -180,7 +180,7 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
         Event::Inc(chat, name, log) => {
             let val = ctx.increment_counter(chat, &name).await;
             if log {
-                ctx.send_message(chat, &match val {
+                ctx.send_message(chat, match val {
                     Ok(count) => format!("{}", count),
                     Err(_) => format!("❌ No such counter {name}"),
                 }).await?;
@@ -229,7 +229,7 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
                 }
             }
             if log {
-                ctx.send_message(chat, &match failed[..] {
+                ctx.send_message(chat, match failed[..] {
                     [] => "✅ Counters removed.".to_string(),
                     [..] => format!("❌ Counters `{}` weren't found.", failed.join(", ")),
                 }).await?;
@@ -255,7 +255,7 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
         },
         Event::Schedule(chat) => {
             for s in format_schedule(&fetch_schedule().await?) {
-                ctx.send_message(chat, &s).await?;
+                ctx.send_message(chat, s).await?;
             }
         },
         Event::DismissAll(chat) => {
@@ -267,12 +267,14 @@ pub async fn handle_event(ctx: &mut Scheduler, resp: Event) -> Result<(), Error>
             for &(chat, message) in &active {
                 ctx.dismiss_message(ChatId(chat), MessageId(message)).await?;
             }
-            ctx.send_message(chat, &format!("{} active reminders dismissed", active.len())).await?;
+            ctx.send_message(chat, format!("{} active reminders dismissed", active.len())).await?;
         },
         Event::RunUserProgram(chat, program) => {
             ctx.mw.send((chat, program)).await?;
         },
-        Event::AddUserProgram(_, _) => {}
+        Event::AddUserProgram(chat, program) => {
+            todo!()
+        }
     }
     Ok(())
 }
@@ -281,10 +283,10 @@ pub async fn handle_request(ctx: &mut Scheduler, req: machine_worker::Request) -
     use machine_worker::Request::*;
     match req {
         SendMessage(chat, msg) => {
-            ctx.send_message(chat, &msg).await?;
+            ctx.send_message(chat, msg).await?;
         },
         ReportError(chat, err) => {
-            ctx.send_message(chat, &format!("Program error occurred: {err}")).await?;
+            ctx.send_message(chat, format!("Program error occurred: {err}")).await?;
         }
     }
 

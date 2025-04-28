@@ -565,29 +565,29 @@ impl Scheduler {
         }
     }
 
-    pub async fn send_message(&self, id: ChatId, message: &str) -> Result<Message, Error> {
+    pub async fn send_message<T: Into<String>>(&self, id: ChatId, message: T) -> Result<Message, Error> {
         Ok(Self::wrap_retry(self.bot.send_message(id, message)).await?)
     }
 
-    pub async fn get_counter(&self, chat: ChatId, name: &str) -> Result<(i64, Option<String>), Error> {
+    pub async fn get_counter<T: rusqlite::ToSql>(&self, chat: ChatId, name: T) -> Result<(i64, Option<String>), Error> {
         Ok(self.db.lock().await
             .query_row("SELECT count, description FROM Counters WHERE chat = ?1 AND name = ?2",
                        params![chat.0, name], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 
-    pub async fn increment_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
+    pub async fn increment_counter<T: rusqlite::ToSql>(&self, chat: ChatId, name: T) -> Result<i64, Error> {
         Ok(self.db.lock().await
             .query_row("UPDATE Counters SET count = count + 1 WHERE chat = ?1 AND name = ?2 RETURNING count",
                        params![chat.0, name], |row| row.get(0))?)
     }
 
-    pub async fn decrement_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
+    pub async fn decrement_counter<T: rusqlite::ToSql>(&self, chat: ChatId, name: T) -> Result<i64, Error> {
         Ok(self.db.lock().await
             .query_row("UPDATE Counters SET count = count - 1 WHERE chat = ?1 AND name = ?2 RETURNING count",
                        params![chat.0, name], |row| row.get(0))?)
     }
 
-    pub async fn reset_counter(&self, chat: ChatId, name: &str) -> Result<i64, Error> {
+    pub async fn reset_counter<T: rusqlite::ToSql>(&self, chat: ChatId, name: T) -> Result<i64, Error> {
         Ok(self.db.lock().await
             .query_row("UPDATE Counters SET count = 0 WHERE chat = ?1 AND name = ?2 RETURNING count",
                        params![chat.0, name], |row| row.get(0))?)
