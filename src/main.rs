@@ -161,7 +161,33 @@ fn format_schedule(sched: &Vec<Vec<String>>) -> Vec<String> {
 
             let mut last_empty_count = 0;
             let mut rows = vec![];
-            for (n, subj) in get_col(0).iter()
+            let mut table_begin = None;
+
+            for i in 0..10 {
+                match get_col(i)
+                    .iter()
+                    .cloned()
+                    .map(|x| x.as_str())
+                    .skip(1)
+                    .next()
+                {
+                    Some("") => {},
+                    Some(_) => {
+                        table_begin = Some(i);
+                        break
+                    }
+                    None => break
+                }
+            }
+
+            let table_begin = match table_begin {
+                Some(x) => x,
+                None => {
+                    return "table not found".into();
+                }
+            };
+
+            for (n, subj) in get_col(table_begin).iter()
                 .take_while(|x| x.chars().all(|x| x.is_digit(10)))
                 .zip(get_col(col)).skip(1) {
                 if n.is_empty() { break; }
